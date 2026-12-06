@@ -1685,6 +1685,9 @@ pub fn evaluate_template(template: &Template, ctx: &EvalContext) -> EvalResult {
     // lazily on first read of any output of a component (see
     // `eval_expr` for `Expr::Member`).
     // ------------------------------------------------------------------
+    // Pre-pass: walk the body in source order so intermediate `var` and
+    // `signal` assignments feed chained sub-components accurately (e.g.
+    // `batch_total <== ledger.total_payout; vault.batch_total <== batch_total;`).
     let mut prepass_env = env.clone();
     let mut comp_decls: Vec<(String, String, Vec<i64>)> = Vec::new();
     let mut comp_wires_exprs: HashMap<String, Vec<(String, Expr)>> = HashMap::new();
@@ -1695,49 +1698,115 @@ pub fn evaluate_template(template: &Template, ctx: &EvalContext) -> EvalResult {
         &mut comp_wires_exprs,
     );
 
-    // Evaluate every sub-component in source-declaration order, with
-    // wires re-evaluated against an env that already has every
-    // previously-evaluated sibling's outputs available.  Circom's
-    // ordering rule ("a signal must be assigned before it is used")
-    // guarantees source order is a valid evaluation order for this
-    // dependency graph.
-    for (comp_name, template_name, args) in &comp_decls {
-        let Some(child_template) = ctx.templates.get(template_name) else {
-            env.insert(
-                comp_name.clone(),
+    let comp_meta: HashMap<String, (String, Vec<i64>)> = comp_decls
+        .iter()
+        .map(|(n, t, a)| (n.clone(), (t.clone(), a.clone())))
+        .collect();
+    let mut evaluated_comps: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut wired_counts: HashMap<String, usize> = HashMap::new();
+    let expected_wire_counts: HashMap<String, usize> = comp_wires_exprs
+        .iter()
+        .map(|(k, v)| (k.clone(), v.len()))
+        .collect();
+
+    let eval_component_now =
+        |comp_name: &str,
+         env_map: &mut HashMap<String, Value>,
+         evaluated: &mut std::collections::HashSet<String>| {
+            if evaluated.contains(comp_name) {
+                return;
+            }
+            evaluated.insert(comp_name.to_string());
+            let Some((template_name, args)) = comp_meta.get(comp_name) else {
+                return;
+            };
+            let Some(child_template) = ctx.templates.get(template_name) else {
+                env_map.insert(
+                    comp_name.to_string(),
+                    Value::Component {
+                        template: template_name.clone(),
+                        signals: HashMap::new(),
+                    },
+                );
+                return;
+            };
+            let mut inputs: HashMap<String, i64> = HashMap::new();
+            if let Some(wires) = comp_wires_exprs.get(comp_name) {
+                for (signal, expr) in wires {
+                    let v = eval_expr(expr, env_map)
+                        .and_then(|v| v.as_int())
+                        .unwrap_or(0);
+                    inputs.insert(signal.clone(), v);
+                }
+            }
+            let child_ctx = EvalContext {
+                templates: ctx.templates,
+                input_signals: inputs.clone(),
+                generic_args: args.clone(),
+                functions: ctx.functions,
+                buses: ctx.buses,
+            };
+            let child_result = evaluate_template(child_template, &child_ctx);
+            let mut signals = inputs;
+            for (k, v) in child_result.outputs {
+                signals.insert(k, v);
+            }
+            env_map.insert(
+                comp_name.to_string(),
                 Value::Component {
                     template: template_name.clone(),
-                    signals: HashMap::new(),
+                    signals,
                 },
             );
-            continue;
         };
-        let mut inputs: HashMap<String, i64> = HashMap::new();
-        if let Some(wires) = comp_wires_exprs.get(comp_name) {
-            for (signal, expr) in wires {
-                let v = eval_expr(expr, &env).and_then(|v| v.as_int()).unwrap_or(0);
-                inputs.insert(signal.clone(), v);
+
+    // Walk top-level statements in source order, evaluating vars/signals and
+    // triggering each sub-component as soon as its last wire is seen (or
+    // immediately for 0-input components).
+    let mut work_env = env.clone();
+    for stmt in &template.body {
+        match stmt {
+            Stmt::VarDecl { name, init, .. } => {
+                let val = init
+                    .as_ref()
+                    .and_then(|e| eval_expr(e, &work_env).and_then(|v| v.as_int()))
+                    .unwrap_or(0);
+                work_env.insert(name.clone(), Value::Int(val));
             }
+            Stmt::ComponentDecl { name, .. } => {
+                if expected_wire_counts.get(name).copied().unwrap_or(0) == 0 {
+                    eval_component_now(name, &mut work_env, &mut evaluated_comps);
+                }
+            }
+            Stmt::Assign { lhs, rhs, .. } => {
+                if let Expr::Member(comp_box, _sig) = lhs {
+                    if let Expr::Ident(comp_name) = comp_box.as_ref() {
+                        let cnt = wired_counts.entry(comp_name.clone()).or_insert(0);
+                        *cnt += 1;
+                        if *cnt >= expected_wire_counts.get(comp_name).copied().unwrap_or(0) {
+                            eval_component_now(comp_name, &mut work_env, &mut evaluated_comps);
+                        }
+                        continue;
+                    }
+                }
+                let val = eval_expr(rhs, &work_env)
+                    .and_then(|v| v.as_int())
+                    .unwrap_or(0);
+                apply_lvalue(lhs, val, &mut work_env);
+            }
+            _ => {}
         }
-        let child_ctx = EvalContext {
-            templates: ctx.templates,
-            input_signals: inputs.clone(),
-            generic_args: args.clone(),
-            functions: ctx.functions,
-            buses: ctx.buses,
-        };
-        let child_result = evaluate_template(child_template, &child_ctx);
-        let mut signals = inputs;
-        for (k, v) in child_result.outputs {
-            signals.insert(k, v);
+    }
+    // Evaluate any remaining sub-components (e.g. wired inside loops or array components).
+    for (comp_name, _, _) in &comp_decls {
+        eval_component_now(comp_name, &mut work_env, &mut evaluated_comps);
+    }
+    // Copy evaluated sub-components into the main pass `env` (leaving parent
+    // vars/signals to be freshly computed by `eval_block`).
+    for (comp_name, _, _) in &comp_decls {
+        if let Some(val) = work_env.get(comp_name) {
+            env.insert(comp_name.clone(), val.clone());
         }
-        env.insert(
-            comp_name.clone(),
-            Value::Component {
-                template: template_name.clone(),
-                signals,
-            },
-        );
     }
 
     // ------------------------------------------------------------------
@@ -2117,15 +2186,13 @@ fn eval_stmt(
                 .and_then(|e| eval_expr(e, env).and_then(|v| v.as_int()))
                 .unwrap_or(0);
             env.insert(name.clone(), Value::Int(val));
-            // `var` declarations are compile-time scratch variables in
-            // Circom — surfacing them as user-visible step variables
-            // would pollute the trace (every for-loop induction
-            // variable would show up as a recorded "value", contrary
-            // to the Circom mental model where only `signal`s carry
-            // values into the witness).  Emit a step-only event.
             events.push(EvalEvent {
                 line: *line,
-                kind: EvalEventKind::Step,
+                kind: EvalEventKind::Variable {
+                    name: name.clone(),
+                    value: val,
+                    is_bool: false,
+                },
             });
         }
         Stmt::InputBusDecl {
@@ -2231,12 +2298,13 @@ fn eval_stmt(
 
             match op {
                 AssignOp::VarAssign => {
-                    // `var` updates are bookkeeping — emit a step but
-                    // no Variable event (mirrors the rationale in
-                    // VarDecl: `var`s aren't user-visible signals).
                     events.push(EvalEvent {
                         line: *line,
-                        kind: EvalEventKind::Step,
+                        kind: EvalEventKind::Variable {
+                            name: lhs_name,
+                            value,
+                            is_bool: false,
+                        },
                     });
                 }
                 AssignOp::SignalAssign | AssignOp::SignalAssignConstrain => {
@@ -2330,10 +2398,7 @@ fn eval_stmt(
                 eval_expr(rhs, env).and_then(|v| v.as_int()),
             ) {
                 if lv != rv {
-                    let text = format!(
-                        "constraint violation at line {line}: \
-                         lhs={lv} != rhs={rv}"
-                    );
+                    let text = format!("line {line}: lhs={lv} != rhs={rv}");
                     events.push(EvalEvent {
                         line: *line,
                         kind: EvalEventKind::ConstraintViolation {
@@ -2369,25 +2434,37 @@ fn eval_stmt(
             update,
             body,
         } => {
-            // Step at the for-loop header line, once.  Init/update
-            // statements (typically `var i = 0` and `i++`) execute
-            // for every iteration but are bookkeeping for the loop;
-            // surfacing them as repeated step events would yield a
-            // confusing per-iteration step train at the for-line.
-            // Apply the init/update side-effects to the env without
-            // emitting events.
-            events.push(EvalEvent {
-                line: *line,
-                kind: EvalEventKind::Step,
-            });
+            // Emit a per-iteration step (and loop-index variable update) at the
+            // `for` header line so CodeTracer's Flow loop detector recognizes
+            // the back-edge and renders an interactive iteration slider.
             let mut sink = Vec::new();
             eval_stmt(init, env, &mut sink, ctx, bool_signals);
+            let loop_var_name = match init.as_ref() {
+                Stmt::VarDecl { name, .. } => Some(name.clone()),
+                _ => None,
+            };
             let mut iterations = 0usize;
             const MAX_ITERATIONS: usize = 10_000;
             while iterations < MAX_ITERATIONS {
                 let c = eval_expr(cond, env).and_then(|v| v.as_int()).unwrap_or(0);
                 if c == 0 {
                     break;
+                }
+                if let Some(ref var_name) = loop_var_name {
+                    let iv = env.get(var_name).and_then(Value::as_int).unwrap_or(0);
+                    events.push(EvalEvent {
+                        line: *line,
+                        kind: EvalEventKind::Variable {
+                            name: var_name.clone(),
+                            value: iv,
+                            is_bool: false,
+                        },
+                    });
+                } else {
+                    events.push(EvalEvent {
+                        line: *line,
+                        kind: EvalEventKind::Step,
+                    });
                 }
                 eval_block(body, env, events, ctx, bool_signals);
                 let mut update_sink = Vec::new();
@@ -2860,5 +2937,120 @@ mod tests {
         };
         let result = evaluate_template(&templates[0], &ctx);
         assert_eq!(result.outputs.get("b"), Some(&100));
+    }
+
+    #[test]
+    fn evaluate_interleaved_component_chain_via_intermediate_signal() {
+        let src = r#"
+template Double() {
+  signal input x;
+  signal output y;
+  y <== x * 2;
+}
+template AddTen() {
+  signal input v;
+  signal output out;
+  out <== v + 10;
+}
+template Main() {
+  signal output final_out;
+  component d = Double();
+  component a = AddTen();
+  d.x <== 7;
+  signal mid;
+  mid <== d.y + 1;
+  a.v <== mid;
+  final_out <== a.out;
+}
+"#;
+        let templates = parse_templates(src);
+        let mut tmap = HashMap::new();
+        for t in &templates {
+            tmap.insert(t.name.clone(), t.clone());
+        }
+        let empty_fns = HashMap::new();
+        let empty_buses = HashMap::new();
+        let ctx = EvalContext {
+            templates: &tmap,
+            input_signals: HashMap::new(),
+            generic_args: Vec::new(),
+            functions: &empty_fns,
+            buses: &empty_buses,
+        };
+        let main_tpl = tmap.get("Main").expect("Main template");
+        let result = evaluate_template(main_tpl, &ctx);
+        // d.y = 14, mid = 15, a.out = 25 — without source-order pre-pass
+        // interleaving, `mid` would be 0 when `a` is pre-evaluated.
+        assert_eq!(result.outputs.get("final_out"), Some(&25));
+    }
+
+    #[test]
+    fn evaluate_for_loop_emits_per_iteration_index_and_var_updates() {
+        let src = "template Loop() {\n  signal output total;\n  var acc = 0;\n  for (var i = 0; i < 3; i++) {\n    acc = acc + i;\n  }\n  total <== acc;\n}\n";
+        let templates = parse_templates(src);
+        let mut tmap = HashMap::new();
+        for t in &templates {
+            tmap.insert(t.name.clone(), t.clone());
+        }
+        let empty_fns = HashMap::new();
+        let empty_buses = HashMap::new();
+        let ctx = EvalContext {
+            templates: &tmap,
+            input_signals: HashMap::new(),
+            generic_args: Vec::new(),
+            functions: &empty_fns,
+            buses: &empty_buses,
+        };
+        let result = evaluate_template(&templates[0], &ctx);
+        let vars: Vec<(String, i64)> = result
+            .events
+            .iter()
+            .filter_map(|ev| match &ev.kind {
+                EvalEventKind::Variable { name, value, .. } => Some((name.clone(), *value)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            vars,
+            vec![
+                ("acc".to_string(), 0),
+                ("i".to_string(), 0),
+                ("acc".to_string(), 0),
+                ("i".to_string(), 1),
+                ("acc".to_string(), 1),
+                ("i".to_string(), 2),
+                ("acc".to_string(), 3),
+                ("total".to_string(), 3),
+            ]
+        );
+    }
+
+    #[test]
+    fn evaluate_constraint_violation_message_is_concise() {
+        let src = "template Bad() {\n  signal output x;\n  x <== 5;\n  x === 9;\n}\n";
+        let templates = parse_templates(src);
+        let mut tmap = HashMap::new();
+        for t in &templates {
+            tmap.insert(t.name.clone(), t.clone());
+        }
+        let empty_fns = HashMap::new();
+        let empty_buses = HashMap::new();
+        let ctx = EvalContext {
+            templates: &tmap,
+            input_signals: HashMap::new(),
+            generic_args: Vec::new(),
+            functions: &empty_fns,
+            buses: &empty_buses,
+        };
+        let result = evaluate_template(&templates[0], &ctx);
+        let viols: Vec<&str> = result
+            .events
+            .iter()
+            .filter_map(|ev| match &ev.kind {
+                EvalEventKind::ConstraintViolation { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(viols, vec!["line 4: lhs=5 != rhs=9"]);
     }
 }

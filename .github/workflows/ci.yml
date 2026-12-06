@@ -33,3 +33,44 @@ jobs:
       # none, so ask the shared workflow to install the CLI.
       install-repro: true
     secrets: inherit
+
+  # Two checks the shared recorder CI does not run, on one Nix leg:
+  #
+  # - `just test-dev-shell` enters this repository's dev shell (`nix develop`)
+  #   from a scratch git repository and asserts nothing is written there. It
+  #   needs Nix itself, so it is not part of the in-shell `test` recipe.
+  # - `just verify-packaging-sources` checks the source-only packaging channels
+  #   (homebrew, nix, aur, scoop, chocolatey), which verify without a build;
+  #   deb and rpm are verified in publish-deb.yml / publish-rpm.yml on the
+  #   package just built. `verify-package` is strict: a missing tool fails the
+  #   job instead of passing it vacuously.
+  dev-shell-and-packaging:
+    name: Dev shell and packaging sources
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Mint installation token for cross-repo sibling clones
+        id: ci_token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+
+      - name: Setup dev env
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        with:
+          env-flavor: nix
+          gh-token: ${{ steps.ci_token.outputs.token }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-cache: ${{ vars.ATTIC_CACHE }}
+          attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
+
+      - name: Dev shell writes nothing into other repositories
+        run: dev-exec just test-dev-shell
+
+      - name: Verify packaging sources
+        run: dev-exec just verify-packaging-sources

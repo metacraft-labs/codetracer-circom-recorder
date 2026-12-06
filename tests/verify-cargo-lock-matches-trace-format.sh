@@ -57,8 +57,15 @@
 #
 # Reading the pin
 # ---------------
-# `repro.lock` is TOML whose `deps` is a one-line array of inline tables. The
-# script does not depend on python3, so the record is selected with grep: each inline
+# `repro.lock` is TOML whose `deps` is an array of inline tables, written in
+# one of two layouts: the whole array on the single `deps = [ ... ]` line
+# (older locks), or `deps = [` alone on its line, one inline table per line,
+# interleaved `#` comment lines, and the closing `]` alone on the last line
+# (what `repro lock update` writes since reprobuild 0.2.38). The script does
+# not depend on python3, so awk first collects the text of the array in
+# either layout (from the `deps = [` line through the line that closes it,
+# dropping whole-line comments; an array that never closes is a parse
+# failure), and grep then selects the record: each inline
 # table is isolated, and the one whose `name` KEY is exactly
 # `codetracer-trace-format` is taken. Matching the bare string would also hit
 # the self record's `depends = "...,codetracer-trace-format,..."`. Anything
@@ -99,7 +106,7 @@ fail() {
   exit 1
 }
 
-for tool in "${CARGO}" git tar diff cmp grep mktemp; do
+for tool in "${CARGO}" git tar diff cmp grep awk tr mktemp; do
   command -v "${tool}" >/dev/null 2>&1 || fail \
     "'${tool}' is required and is not on PATH. Run inside the dev shell: 'nix develop --command just test'. NOTHING about Cargo.lock has been established by this run."
 done
@@ -115,8 +122,28 @@ DEPS_LINES="$(grep -cE '^deps = \[' "${REPO_ROOT}/repro.lock" || true)"
 [[ "${DEPS_LINES}" == "1" ]] || fail \
   "expected exactly one 'deps = [' line in repro.lock, found ${DEPS_LINES}. The lock layout changed; update this check's parser. This is a parse failure, NOT a statement about Cargo.lock."
 
-RECORDS="$(grep -E '^deps = \[' "${REPO_ROOT}/repro.lock" |
-  grep -oE '\{[^{}]*\}' |
+# The text of the `deps` array, joined onto one line, in either layout. A
+# one-line array ends on the `deps = [` line itself; a multi-line array ends
+# at the first line holding only `]`. awk exits 2 when the array never closes.
+DEPS_TEXT_RC=0
+DEPS_TEXT="$(awk '
+  !in_deps && /^deps = \[/ {
+    in_deps = 1
+    print
+    if ($0 ~ /\][[:space:]]*$/) { in_deps = 0; closed = 1 }
+    next
+  }
+  in_deps && /^[[:space:]]*#/ { next }
+  in_deps {
+    print
+    if ($0 ~ /^[[:space:]]*\][[:space:]]*$/) { in_deps = 0; closed = 1 }
+  }
+  END { if (!closed) exit 2 }
+' "${REPO_ROOT}/repro.lock" | tr '\n' ' ')" || DEPS_TEXT_RC=$?
+[[ "${DEPS_TEXT_RC}" == "0" ]] || fail \
+  "the 'deps = [' array in repro.lock is not closed by a ']' (awk exit ${DEPS_TEXT_RC}). The lock layout changed; update this check's parser. This is a parse failure, NOT a statement about Cargo.lock."
+
+RECORDS="$(grep -oE '\{[^{}]*\}' <<< "${DEPS_TEXT}" |
   grep -E "(\{ *|, *)name = \"${SIBLING_NAME}\" *(,|\})" || true)"
 RECORD_COUNT="$(grep -c . <<< "${RECORDS}" || true)"
 [[ "${RECORD_COUNT}" == "1" ]] || fail \
