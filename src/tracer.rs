@@ -1454,20 +1454,12 @@ impl CircomTracer {
                         source_path,
                         Line(ev.line as i64),
                     );
-                    let printable = if signal_prefix.is_empty() {
-                        name.clone()
-                    } else {
-                        // Wires already use the form `comp.signal` —
-                        // don't double-prefix them.  A prefixed form is
-                        // only desirable for *plain* signal names
-                        // (`y` -> `add5.y`); names that already contain
-                        // a `.` belong to a sub-component the parent is
-                        // wiring and should be emitted as-is from the
-                        // recurse-down call (where signal_prefix
-                        // empty).  Inside a recursed call, the prefix
-                        // captures the component path from main.
-                        format!("{signal_prefix}{name}")
-                    };
+                    // Emit unprefixed local names inside each template's own call
+                    // frame so Flow badges match source identifiers cleanly, input
+                    // signals aren't duplicated with `arg(...)`, and Value Origin
+                    // can resolve RHS identifier chains natively.
+                    let printable = name.clone();
+                    let _ = signal_prefix;
                     let value_record = if *is_bool {
                         ValueRecord::Bool {
                             b: *value != 0,
@@ -1492,17 +1484,12 @@ impl CircomTracer {
                     // visible step + variable for the parent frame.
                 }
                 EvalEventKind::ConstraintViolation { text, .. } => {
-                    // Surface the violation as a tagged special event
-                    // so debugger consumers can flag the offending
-                    // line.  The content is `constraint_violation=<text>`
-                    // where `<text>` includes the source-line, lhs,
-                    // and rhs values (built by the evaluator).
-                    let content = format!("constraint_violation={text}");
+                    // Surface the violation concisely as a tagged special event.
                     TraceWriter::register_special_event(
                         &mut *self.writer,
                         EventLogKind::EvmEvent,
                         "constraint_violation",
-                        &content,
+                        text,
                     );
                 }
                 EvalEventKind::ComponentEnter {

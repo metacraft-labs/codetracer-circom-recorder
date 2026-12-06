@@ -882,29 +882,21 @@ fn test_control_flow_test_via_ct_print_full() {
     //     evaluated total/bonus/result values
     // = 19 step events.  +1 call_entry +1 call_exit = 21 events.
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(19), "steps; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(23), "steps; counts={counts}");
     assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(0),
         "io_events; counts={counts}"
     );
-    // Values: every step-with-vars carries one Variable event;
-    // here that's the 3 signal assignments (total/bonus/result).
-    // Each non-vars step still counts as a "step" but emits 0 Variable
-    // events.  The values-count below mirrors that — 19 step events
-    // with at most one variable each, but only 3 carrying a Variable
-    // (the three signal assignments).  Older Nim trace writers
-    // counted the empty step records too, so the canonical count
-    // surfaces as 19 here.
     assert_eq!(
         counts["values"].as_u64(),
-        Some(19),
+        Some(23),
         "values; counts={counts}"
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 23, "events.len()");
+    assert_eq!(events.len(), 27, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence ----------------------------------------------
@@ -935,20 +927,32 @@ fn test_control_flow_test_via_ct_print_full() {
         .collect();
     assert_eq!(
         step_lines,
-        vec![1, 40, 17, 18, 19, 21, 23, 24, 25, 25, 25, 25, 25, 28, 29, 30, 35, 36, 37]
+        vec![
+            1, 40, 17, 18, 19, 21, 23, 24, 25, 24, 25, 24, 25, 24, 25, 24, 25, 28, 29, 30, 35, 36,
+            37
+        ]
     );
 
     // ----- Decoded variable values ------------------------------------
-    // The structured evaluator surfaces only **signal** assignments
-    // as Variable events — `var` declarations / mutations are
-    // bookkeeping (compile-time scratch) and would otherwise pollute
-    // the "values" pane with the for-loop induction variable, the
-    // accumulator's intermediate values, etc.  This is why the
-    // signal outputs (total/bonus/result) are the only entries
-    // surfaced here.
+    // `var` declarations, per-iteration loop index updates, `var`
+    // mutations, and `signal` assignments all surface as Variable events.
     assert_eq!(
         observed_int_vars(&doc),
         vec![
+            ("start".to_string(), 7),
+            ("acc".to_string(), 0),
+            ("i".to_string(), 0),
+            ("acc".to_string(), 0),
+            ("i".to_string(), 1),
+            ("acc".to_string(), 2),
+            ("i".to_string(), 2),
+            ("acc".to_string(), 6),
+            ("i".to_string(), 3),
+            ("acc".to_string(), 12),
+            ("i".to_string(), 4),
+            ("acc".to_string(), 20),
+            ("b".to_string(), 0),
+            ("b".to_string(), 100),
             ("total".to_string(), 20),
             ("bonus".to_string(), 100),
             ("result".to_string(), 120),
@@ -975,6 +979,20 @@ fn test_control_flow_test_constants_decode() {
     assert_eq!(
         observed_int_vars(&doc),
         vec![
+            ("start".to_string(), 7),
+            ("acc".to_string(), 0),
+            ("i".to_string(), 0),
+            ("acc".to_string(), 0),
+            ("i".to_string(), 1),
+            ("acc".to_string(), 2),
+            ("i".to_string(), 2),
+            ("acc".to_string(), 6),
+            ("i".to_string(), 3),
+            ("acc".to_string(), 12),
+            ("i".to_string(), 4),
+            ("acc".to_string(), 20),
+            ("b".to_string(), 0),
+            ("b".to_string(), 100),
             ("total".to_string(), 20),
             ("bonus".to_string(), 100),
             ("result".to_string(), 120),
@@ -1117,20 +1135,17 @@ fn test_nested_template_test_via_ct_print_full() {
     assert_eq!(
         observed_int_vars(&doc),
         vec![
-            ("inner.out".to_string(), 3),
-            ("middle.out".to_string(), 13),
+            ("out".to_string(), 3),
+            ("out".to_string(), 13),
             ("outer_result".to_string(), 113),
         ],
     );
 }
 
 /// Spec-correct expectation: nested-template intermediate output
-/// values must surface as Variable events so debugger users can
-/// inspect what each sub-template computed.  The structured
-/// evaluator recursively evaluates each sub-template and feeds its
-/// outputs back into the parent's env, so `inner.out`, `middle.out`,
-/// and `outer_result` all surface with their evaluator-folded
-/// integer values.
+/// values must surface as Variable events inside each template's own
+/// frame using unprefixed local names (`out` inside `Inner` and
+/// `Middle`, and `outer_result` inside `NestedTemplate`).
 #[test]
 fn test_nested_template_test_intermediate_outputs_decode() {
     let Some((doc, _)) = record_and_dump_full(
@@ -1141,8 +1156,8 @@ fn test_nested_template_test_intermediate_outputs_decode() {
     };
     let observed = observed_int_vars(&doc);
     for want in [
-        ("inner.out".to_string(), 3i64),
-        ("middle.out".to_string(), 13i64),
+        ("out".to_string(), 3i64),
+        ("out".to_string(), 13i64),
         ("outer_result".to_string(), 113i64),
     ] {
         assert!(
@@ -1324,11 +1339,11 @@ fn test_signal_hierarchy_test_via_ct_print_full() {
         observed_int_vars(&doc),
         vec![
             ("x".to_string(), 4),
-            ("add5.x".to_string(), 4),
-            ("add5.y".to_string(), 9),
+            ("x".to_string(), 4),
+            ("y".to_string(), 9),
             ("in".to_string(), 9),
-            ("mul2.in".to_string(), 9),
-            ("mul2.out".to_string(), 18),
+            ("in".to_string(), 9),
+            ("out".to_string(), 18),
             ("add5.x".to_string(), 4),
             ("mul2.in".to_string(), 9),
             ("total".to_string(), 19),
@@ -1337,11 +1352,9 @@ fn test_signal_hierarchy_test_via_ct_print_full() {
 }
 
 /// Spec-correct expectation: every signal in a wired
-/// sub-component chain must surface with its computed value.  The
-/// structured evaluator wires each sub-template's input signals
-/// before its body runs, evaluates the body, and stores its outputs
-/// in the parent's env so subsequent reads of `comp.signal` resolve
-/// to the right integer.
+/// sub-component chain must surface with its computed value (unprefixed
+/// frame-local names inside child frames, component-qualified wires in
+/// the parent frame).
 #[test]
 fn test_signal_hierarchy_test_chain_values_decode() {
     let Some((doc, _)) = record_and_dump_full(
@@ -1353,9 +1366,9 @@ fn test_signal_hierarchy_test_chain_values_decode() {
     let observed = observed_int_vars(&doc);
     for want in [
         ("add5.x".to_string(), 4i64),
-        ("add5.y".to_string(), 9i64),
+        ("y".to_string(), 9i64),
         ("mul2.in".to_string(), 9i64),
-        ("mul2.out".to_string(), 18i64),
+        ("out".to_string(), 18i64),
         ("total".to_string(), 19i64),
     ] {
         assert!(
@@ -1545,7 +1558,7 @@ fn test_for_loop_unroll_test_via_ct_print_full() {
     // sits inside the outer body, which is replayed once per outer
     // iteration.
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(15), "steps; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(20), "steps; counts={counts}");
     assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
@@ -1554,12 +1567,12 @@ fn test_for_loop_unroll_test_via_ct_print_full() {
     );
     assert_eq!(
         counts["values"].as_u64(),
-        Some(15),
+        Some(20),
         "values; counts={counts}"
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 19, "events.len()");
+    assert_eq!(events.len(), 24, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence ----------------------------------------------
@@ -1584,15 +1597,34 @@ fn test_for_loop_unroll_test_via_ct_print_full() {
         .collect();
     assert_eq!(
         step_lines,
-        vec![1, 34, 22, 24, 25, 26, 27, 27, 26, 27, 27, 26, 27, 27, 31]
+        vec![1, 34, 22, 24, 25, 26, 27, 26, 27, 25, 26, 27, 26, 27, 25, 26, 27, 26, 27, 31]
     );
 
     // ----- Decoded variable values ------------------------------------
-    // Only the final `total <== acc;` surfaces a Variable event.
-    // The for-loop body is `var`-only (acc/i/j are compile-time
-    // scratch and don't pollute the trace; see the rationale in
-    // `eval_stmt::Stmt::VarDecl`).  Total = 0+1+10+11+20+21 = 63.
-    assert_eq!(observed_int_vars(&doc), vec![("total".to_string(), 63)]);
+    // `var` declarations, per-iteration loop indices (`i`, `j`), `acc`
+    // updates, and the final `total <== acc;` all surface as Variable events.
+    assert_eq!(
+        observed_int_vars(&doc),
+        vec![
+            ("acc".to_string(), 0),
+            ("i".to_string(), 0),
+            ("j".to_string(), 0),
+            ("acc".to_string(), 0),
+            ("j".to_string(), 1),
+            ("acc".to_string(), 1),
+            ("i".to_string(), 1),
+            ("j".to_string(), 0),
+            ("acc".to_string(), 11),
+            ("j".to_string(), 1),
+            ("acc".to_string(), 22),
+            ("i".to_string(), 2),
+            ("j".to_string(), 0),
+            ("acc".to_string(), 42),
+            ("j".to_string(), 1),
+            ("acc".to_string(), 63),
+            ("total".to_string(), 63),
+        ]
+    );
 }
 
 /// Spec-correct expectation: nested for loops with compile-time bounds
@@ -1623,10 +1655,10 @@ fn test_for_loop_unroll_test_nested_iterations_emitted() {
         .iter()
         .filter(|e| e["kind"] == "step" && e["line"].as_i64() == Some(26))
         .count();
-    // The inner for-header fires once per outer iteration = 3 times.
+    // The inner for-header fires once per inner iteration (3 × 2 = 6 times).
     assert_eq!(
-        inner_header_count, 3,
-        "expected 3 inner-for-header steps (line 26); events = {events:#?}"
+        inner_header_count, 6,
+        "expected 6 inner-for-header steps (line 26); events = {events:#?}"
     );
 }
 
@@ -1877,14 +1909,14 @@ fn test_wire_to_component_test_via_ct_print_full() {
         observed_int_vars(&doc),
         vec![
             ("x".to_string(), 5),
-            ("step1.x".to_string(), 5),
-            ("step1.out".to_string(), 6),
+            ("x".to_string(), 5),
+            ("out".to_string(), 6),
             ("in".to_string(), 6),
-            ("step2.in".to_string(), 6),
-            ("step2.out".to_string(), 12),
+            ("in".to_string(), 6),
+            ("out".to_string(), 12),
             ("in".to_string(), 12),
-            ("step3.in".to_string(), 12),
-            ("step3.out".to_string(), 9),
+            ("in".to_string(), 12),
+            ("out".to_string(), 9),
             ("step1.x".to_string(), 5),
             ("step2.in".to_string(), 6),
             ("step3.in".to_string(), 12),
@@ -1912,12 +1944,11 @@ fn test_wire_to_component_test_chain_propagates_end_to_end() {
         "expected `final = 109` in observed = {observed:?}"
     );
     // Each intermediate hop of the wire chain must surface its
-    // computed value, not the witness's "every signal is 0" output
-    // for inputless circuits.
+    // computed value (frame-local `out` inside each stage template).
     for want in [
-        ("step1.out".to_string(), 6i64),
-        ("step2.out".to_string(), 12i64),
-        ("step3.out".to_string(), 9i64),
+        ("out".to_string(), 6i64),
+        ("out".to_string(), 12i64),
+        ("out".to_string(), 9i64),
     ] {
         assert!(
             observed.contains(&want),
@@ -1962,7 +1993,7 @@ fn test_circomlib_num2bits_test_via_ct_print_full() {
     // + (4 iters × 4 body lines = 16) + 1 final `===`.
     // 1 call_entry + 1 call_exit = 26 events.
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(24), "steps; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(27), "steps; counts={counts}");
     assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
@@ -1971,7 +2002,7 @@ fn test_circomlib_num2bits_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 28, "events.len()");
+    assert_eq!(events.len(), 31, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence ----------------------------------------------
@@ -2012,29 +2043,35 @@ fn test_circomlib_num2bits_test_via_ct_print_full() {
     assert_eq!(
         step_lines,
         vec![
-            1, 32, 18, 19, 21, 22, 23, 24, 25, 26, 27, 24, 25, 26, 27, 24, 25, 26, 27, 24, 25, 26,
-            27, 29
+            1, 32, 18, 19, 21, 22, 23, 24, 25, 26, 27, 23, 24, 25, 26, 27, 23, 24, 25, 26, 27, 23,
+            24, 25, 26, 27, 29
         ]
     );
 
     // ----- Decoded variable values ------------------------------------
-    // The recorder surfaces:
-    //   * `in = 0` (input-signal decl, line 18) twice — once as the
-    //     prefixed parent-frame view (input decls always emit a
-    //     Variable in the recorder's per-frame walk) and once for the
-    //     evaluator's input-signal decl event inside the body.
-    //   * `out[i] = 0` for each i in 0..4 (the `<--` assignment on
-    //     line 24 surfaces with the indexed name resolved against the
-    //     loop-induction var).
     assert_eq!(
         observed_int_vars(&doc),
         vec![
             ("in".to_string(), 0),
             ("in".to_string(), 0),
+            ("lc1".to_string(), 0),
+            ("e2".to_string(), 1),
+            ("i".to_string(), 0),
             ("out[0]".to_string(), 0),
+            ("lc1".to_string(), 0),
+            ("e2".to_string(), 2),
+            ("i".to_string(), 1),
             ("out[1]".to_string(), 0),
+            ("lc1".to_string(), 0),
+            ("e2".to_string(), 4),
+            ("i".to_string(), 2),
             ("out[2]".to_string(), 0),
+            ("lc1".to_string(), 0),
+            ("e2".to_string(), 8),
+            ("i".to_string(), 3),
             ("out[3]".to_string(), 0),
+            ("lc1".to_string(), 0),
+            ("e2".to_string(), 16),
         ],
     );
 }
@@ -2105,7 +2142,7 @@ fn test_template_signal_args_test_via_ct_print_full() {
     // + 3 body iterations + 1 final `sum <== acc;`.
     // 1 call_entry + 1 call_exit = 12 events.
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(10), "steps; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(12), "steps; counts={counts}");
     assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
@@ -2114,12 +2151,12 @@ fn test_template_signal_args_test_via_ct_print_full() {
     );
     assert_eq!(
         counts["values"].as_u64(),
-        Some(10),
+        Some(12),
         "values; counts={counts}"
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 14, "events.len()");
+    assert_eq!(events.len(), 16, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence ----------------------------------------------
@@ -2160,14 +2197,25 @@ fn test_template_signal_args_test_via_ct_print_full() {
         .filter(|e| e["kind"] == "step")
         .map(|e| e["line"].as_i64().expect("step.line i64"))
         .collect();
-    assert_eq!(step_lines, vec![1, 32, 22, 23, 25, 26, 27, 27, 27, 29]);
+    assert_eq!(
+        step_lines,
+        vec![1, 32, 22, 23, 25, 26, 27, 26, 27, 26, 27, 29]
+    );
 
     // ----- Decoded variable values ------------------------------------
-    // `in = 0` (input decl) and `sum = 0` (final assign).  The
-    // recorder defaults inputs to 0, so the sum of 3 zeros is 0.
     assert_eq!(
         observed_int_vars(&doc),
-        vec![("in".to_string(), 0), ("sum".to_string(), 0)],
+        vec![
+            ("in".to_string(), 0),
+            ("acc".to_string(), 0),
+            ("i".to_string(), 0),
+            ("acc".to_string(), 0),
+            ("i".to_string(), 1),
+            ("acc".to_string(), 0),
+            ("i".to_string(), 2),
+            ("acc".to_string(), 0),
+            ("sum".to_string(), 0),
+        ],
     );
 }
 
@@ -2235,7 +2283,7 @@ fn test_signal_array_test_via_ct_print_full() {
     // steps carry the input-arg snapshot).  See the discovery
     // run for the precise per-line breakdown.
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(10), "steps; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(13), "steps; counts={counts}");
     assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
@@ -2244,12 +2292,12 @@ fn test_signal_array_test_via_ct_print_full() {
     );
     assert_eq!(
         counts["values"].as_u64(),
-        Some(10),
+        Some(13),
         "values; counts={counts}"
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 14, "events.len()");
+    assert_eq!(events.len(), 17, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence ----------------------------------------------
@@ -2292,27 +2340,24 @@ fn test_signal_array_test_via_ct_print_full() {
         .filter(|e| e["kind"] == "step")
         .map(|e| e["line"].as_i64().expect("step.line i64"))
         .collect();
-    assert_eq!(step_lines, vec![1, 31, 22, 23, 24, 26, 27, 27, 27, 27]);
+    assert_eq!(
+        step_lines,
+        vec![1, 31, 22, 23, 24, 26, 27, 26, 27, 26, 27, 26, 27]
+    );
 
     // ----- Decoded variable values ------------------------------------
-    // The recorder surfaces:
-    //   * `a = 0` and `b = 0` on the component-main step (line 31)
-    //     — these are the input-signal staging that mirrors the
-    //     call_entry args list.
-    //   * `c[0] = 0`, `c[1] = 0`, `c[2] = 0`, `c[3] = 0` for each
-    //     iteration of the for loop body (line 27).
-    // The indexed names (`c[0]`, `c[1]`, ...) are the proof that the
-    // env-aware `expr_to_name_with_env` helper resolves the loop
-    // induction var `i` against the current evaluation env so the
-    // right per-iteration index surfaces in the trace.
     assert_eq!(
         observed_int_vars(&doc),
         vec![
             ("a".to_string(), 0),
             ("b".to_string(), 0),
+            ("i".to_string(), 0),
             ("c[0]".to_string(), 0),
+            ("i".to_string(), 1),
             ("c[1]".to_string(), 0),
+            ("i".to_string(), 2),
             ("c[2]".to_string(), 0),
+            ("i".to_string(), 3),
             ("c[3]".to_string(), 0),
         ],
     );
@@ -2579,7 +2624,7 @@ fn test_component_array_test_via_ct_print_full() {
     // a wire-back step (line 18) and an output-assignment step
     // (line 28 / 29).
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(24), "steps; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(26), "steps; counts={counts}");
     assert_eq!(counts["calls"].as_u64(), Some(5), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
@@ -2588,12 +2633,12 @@ fn test_component_array_test_via_ct_print_full() {
     );
     assert_eq!(
         counts["values"].as_u64(),
-        Some(24),
+        Some(26),
         "values; counts={counts}"
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 34, "events.len()");
+    assert_eq!(events.len(), 36, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence — 1 parent + 3 sibling sub-components -------
@@ -2660,21 +2705,24 @@ fn test_component_array_test_via_ct_print_full() {
         vec![
             ("in".to_string(), 0),
             // i=0
+            ("i".to_string(), 0),
             ("x".to_string(), 0),
-            ("subs[0].x".to_string(), 0),
-            ("subs[0].y".to_string(), 0),
+            ("x".to_string(), 0),
+            ("y".to_string(), 0),
             ("subs[0].x".to_string(), 0),
             ("out[0]".to_string(), 0),
             // i=1
+            ("i".to_string(), 1),
             ("x".to_string(), 0),
-            ("subs[1].x".to_string(), 0),
-            ("subs[1].y".to_string(), 0),
+            ("x".to_string(), 0),
+            ("y".to_string(), 0),
             ("subs[1].x".to_string(), 0),
             ("out[1]".to_string(), 0),
             // i=2
+            ("i".to_string(), 2),
             ("x".to_string(), 0),
-            ("subs[2].x".to_string(), 0),
-            ("subs[2].y".to_string(), 0),
+            ("x".to_string(), 0),
+            ("y".to_string(), 0),
             ("subs[2].x".to_string(), 0),
             ("out[2]".to_string(), 0),
         ],
@@ -2818,20 +2866,20 @@ fn test_circomlib_iszero_test_via_ct_print_full() {
         vec![
             // IsNonZero(0)
             ("in".to_string(), 0),
-            ("nz_a.in".to_string(), 0),
+            ("in".to_string(), 0),
             // IsNonZero(7)
             ("in".to_string(), 7),
-            ("nz_b.in".to_string(), 7),
+            ("in".to_string(), 7),
             // IsEqual(5, 5)
             ("a".to_string(), 5),
             ("b".to_string(), 5),
-            ("eq_a.a".to_string(), 5),
-            ("eq_a.b".to_string(), 5),
+            ("a".to_string(), 5),
+            ("b".to_string(), 5),
             // IsEqual(5, 9)
             ("a".to_string(), 5),
             ("b".to_string(), 9),
-            ("eq_b.a".to_string(), 5),
-            ("eq_b.b".to_string(), 9),
+            ("a".to_string(), 5),
+            ("b".to_string(), 9),
             // Parent re-emit of each wire site (TopLevel frame view)
             ("nz_a.in".to_string(), 0),
             ("nz_b.in".to_string(), 7),
@@ -2842,15 +2890,15 @@ fn test_circomlib_iszero_test_via_ct_print_full() {
         ],
     );
 
-    // ----- Bool variables (comparator outputs, both the
-    // sub-component's own `out` and the parent's wire-back) ----------
+    // ----- Bool variables (comparator outputs: frame-local `out` inside
+    // each comparator + parent wire-backs) -----------------------------
     assert_eq!(
         bool_vars,
         vec![
-            ("nz_a.out".to_string(), false, "false".to_string()),
-            ("nz_b.out".to_string(), true, "true".to_string()),
-            ("eq_a.out".to_string(), true, "true".to_string()),
-            ("eq_b.out".to_string(), false, "false".to_string()),
+            ("out".to_string(), false, "false".to_string()),
+            ("out".to_string(), true, "true".to_string()),
+            ("out".to_string(), true, "true".to_string()),
+            ("out".to_string(), false, "false".to_string()),
             ("nz_zero".to_string(), false, "false".to_string()),
             ("nz_seven".to_string(), true, "true".to_string()),
             ("eq_same".to_string(), true, "true".to_string()),
@@ -2909,7 +2957,7 @@ fn test_var_vs_signal_test_via_ct_print_full() {
     //     event for `out`
     // = 12 step events.  + 1 call_entry + 1 call_exit = 14 events.
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(12), "steps; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(16), "steps; counts={counts}");
     assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
@@ -2918,12 +2966,12 @@ fn test_var_vs_signal_test_via_ct_print_full() {
     );
     assert_eq!(
         counts["values"].as_u64(),
-        Some(12),
+        Some(16),
         "values; counts={counts}"
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 16, "events.len()");
+    assert_eq!(events.len(), 20, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence ----------------------------------------------
@@ -2959,15 +3007,30 @@ fn test_var_vs_signal_test_via_ct_print_full() {
         .collect();
     assert_eq!(
         step_lines,
-        vec![1, 32, 21, 23, 24, 25, 26, 26, 26, 26, 26, 29]
+        vec![1, 32, 21, 23, 24, 25, 26, 25, 26, 25, 26, 25, 26, 25, 26, 29]
     );
 
     // ----- Decoded variable values ------------------------------------
-    // Only the `signal output out` assignment surfaces as a Variable
-    // event — every `var` declaration / mutation is bookkeeping and
-    // emits a bare Step (zero Variable events).  The folded value is
-    // 0 + (0+7) + (1+7) + (2+7) + (3+7) + (4+7) = 0+7+8+9+10+11 = 45.
-    assert_eq!(observed_int_vars(&doc), vec![("out".to_string(), 45)]);
+    // `var` declarations, per-iteration loop index `i`, `sum` updates,
+    // and the final `signal output out` all surface as Variable events.
+    assert_eq!(
+        observed_int_vars(&doc),
+        vec![
+            ("k".to_string(), 7),
+            ("sum".to_string(), 0),
+            ("i".to_string(), 0),
+            ("sum".to_string(), 7),
+            ("i".to_string(), 1),
+            ("sum".to_string(), 15),
+            ("i".to_string(), 2),
+            ("sum".to_string(), 24),
+            ("i".to_string(), 3),
+            ("sum".to_string(), 34),
+            ("i".to_string(), 4),
+            ("sum".to_string(), 45),
+            ("out".to_string(), 45),
+        ]
+    );
 }
 
 // --- if_else_compile_time_test.circom -------------------------------------
@@ -3115,12 +3178,12 @@ fn test_if_else_compile_time_test_via_ct_print_full() {
         vec![
             // b0 = Branch(0): then-branch taken
             ("x".to_string(), 0),
-            ("b0.x".to_string(), 0),
-            ("b0.y".to_string(), 0),
+            ("x".to_string(), 0),
+            ("y".to_string(), 0),
             // b1 = Branch(1): else-branch taken
             ("x".to_string(), 0),
-            ("b1.x".to_string(), 0),
-            ("b1.y".to_string(), 100),
+            ("x".to_string(), 0),
+            ("y".to_string(), 100),
             // Pair frame: wire-up + output assignments
             ("b0.x".to_string(), 0),
             ("b1.x".to_string(), 0),
@@ -3226,6 +3289,13 @@ fn test_bitwise_var_ops_test_via_ct_print_full() {
     assert_eq!(
         observed_int_vars(&doc),
         vec![
+            ("a".to_string(), 240),
+            ("b".to_string(), 15),
+            ("and_v".to_string(), 0),
+            ("or_v".to_string(), 255),
+            ("xor_v".to_string(), 255),
+            ("shl_v".to_string(), 960),
+            ("shr_v".to_string(), 15),
             ("and_out".to_string(), 0),
             ("or_out".to_string(), 255),
             ("xor_out".to_string(), 255),
@@ -3331,7 +3401,15 @@ fn test_field_arithmetic_test_via_ct_print_full() {
     //              = (-999_653 + 1_000_003) % 1_000_003 = 350
     assert_eq!(
         observed_int_vars(&doc),
-        vec![("sum_out".to_string(), 150), ("diff_out".to_string(), 350),],
+        vec![
+            ("p".to_string(), 1000003),
+            ("a".to_string(), 999903),
+            ("b".to_string(), 250),
+            ("sum_mod".to_string(), 150),
+            ("diff_mod".to_string(), 350),
+            ("sum_out".to_string(), 150),
+            ("diff_out".to_string(), 350),
+        ],
     );
 }
 
@@ -3612,9 +3690,9 @@ fn test_custom_template_test_via_ct_print_full() {
             ("b".to_string(), 0),
             ("a".to_string(), 0),
             ("b".to_string(), 0),
-            ("gate.a".to_string(), 0),
-            ("gate.b".to_string(), 0),
-            ("gate.c".to_string(), 0),
+            ("a".to_string(), 0),
+            ("b".to_string(), 0),
+            ("c".to_string(), 0),
             ("gate.a".to_string(), 0),
             ("gate.b".to_string(), 0),
             ("c".to_string(), 0),
@@ -3768,7 +3846,7 @@ fn test_range_proof_test_via_ct_print_full() {
     assert_eq!(io_events[0]["io_kind"].as_str(), Some("EvmEvent"));
     assert_eq!(
         io_events[0]["text"].as_str(),
-        Some("constraint_violation=constraint violation at line 42: lhs=100 != rhs=256"),
+        Some("line 42: lhs=100 != rhs=256"),
     );
 
     let counts = &doc["counts"];
@@ -3995,7 +4073,7 @@ fn test_parallel_template_test_via_ct_print_full() {
     // = 9 step events.  + 1 call_entry + 1 call_exit + 1 io_event
     // = 12 events.
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(9), "steps; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(12), "steps; counts={counts}");
     assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
@@ -4004,11 +4082,11 @@ fn test_parallel_template_test_via_ct_print_full() {
     );
     assert_eq!(
         counts["values"].as_u64(),
-        Some(9),
+        Some(12),
         "values; counts={counts}"
     );
 
-    assert_eq!(events.len(), 14, "events.len()");
+    assert_eq!(events.len(), 17, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence ----------------------------------------------
@@ -4053,26 +4131,23 @@ fn test_parallel_template_test_via_ct_print_full() {
         .filter(|e| e["kind"] == "step")
         .map(|e| e["line"].as_i64().expect("step.line i64"))
         .collect();
-    assert_eq!(step_lines, vec![1, 30, 22, 23, 25, 26, 26, 26, 26]);
+    assert_eq!(
+        step_lines,
+        vec![1, 30, 22, 23, 25, 26, 25, 26, 25, 26, 25, 26]
+    );
 
     // ----- Decoded variable values ------------------------------------
-    // The recorder surfaces:
-    //   * `in = 0` on the BatchHash body's input-decl step (line 22) —
-    //     mirrors the call_entry args.
-    //   * Per iteration of the for body: `out[i] = 0` (the
-    //     square-of-zero result).
-    // Per-instance value preservation is the load-bearing pin for
-    // parallel templates: every `out[i]` slot must surface
-    // independently (rather than collapsing into a single aggregate
-    // event) so debugger consumers can step through each iteration
-    // separately, as for regular templates.
     assert_eq!(
         observed_int_vars(&doc),
         vec![
             ("in".to_string(), 0),
+            ("i".to_string(), 0),
             ("out[0]".to_string(), 0),
+            ("i".to_string(), 1),
             ("out[1]".to_string(), 0),
+            ("i".to_string(), 2),
             ("out[2]".to_string(), 0),
+            ("i".to_string(), 3),
             ("out[3]".to_string(), 0),
         ],
     );
@@ -4520,10 +4595,9 @@ fn circom_2_2_path() -> PathBuf {
     if let Ok(p) = std::env::var("CIRCOM_2_2_BIN") {
         return PathBuf::from(p);
     }
-    assert!(
-        !cfg!(windows),
-        "required Windows CIRCOM_2_2_BIN must select Circom 2.2.3"
-    );
+    if cfg!(windows) {
+        panic!("required Windows CIRCOM_2_2_BIN must select Circom 2.2.3");
+    }
     PathBuf::from("circom-bus")
 }
 
