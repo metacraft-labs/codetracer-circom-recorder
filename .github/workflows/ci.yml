@@ -34,11 +34,16 @@ jobs:
       install-repro: true
     secrets: inherit
 
-  # Two checks the shared recorder CI does not run, on one Nix leg:
+  # Three checks the shared recorder CI does not run, on one Nix leg:
   #
   # - `just test-dev-shell` enters this repository's dev shell (`nix develop`)
   #   from a scratch git repository and asserts nothing is written there. It
   #   needs Nix itself, so it is not part of the in-shell `test` recipe.
+  # - `just verify-recipe-tool-provisioning` plans repro.nim's `test`
+  #   collection under nix-mode tool provisioning (what NixOS runners select)
+  #   and fails when a `uses:` tool has no definition in scope. It needs
+  #   `repro` and Nix and realizes every `uses:` tool with Nix, so it is not
+  #   part of the in-shell `test` recipe either.
   # - `just verify-packaging-sources` checks the source-only packaging channels
   #   (homebrew, nix, aur, scoop, chocolatey), which verify without a build;
   #   deb and rpm are verified in publish-deb.yml / publish-rpm.yml on the
@@ -71,6 +76,22 @@ jobs:
 
       - name: Dev shell writes nothing into other repositories
         run: dev-exec just test-dev-shell
+
+      # The nix flavor of setup-dev-env installs no `repro`; install it as the
+      # shared recorder CI does for `install-repro`. It prepends the CLI to
+      # PATH for later steps, and `dev-exec` keeps that PATH.
+      - name: Install the repro CLI
+        uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@dev
+        with:
+          gh-token: ${{ steps.ci_token.outputs.token }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-cache: ${{ vars.ATTIC_CACHE }}
+          attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
+
+      - name: Recipe tools resolve under nix-mode provisioning
+        run: dev-exec just verify-recipe-tool-provisioning
 
       - name: Verify packaging sources
         run: dev-exec just verify-packaging-sources

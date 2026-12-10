@@ -45,6 +45,14 @@ test-portable: build-decoder
 test-hook-ownership:
   python3 -m unittest discover -s tests -p test_canonical_hook_ownership.py
 
+# Every tool repro.nim names in `uses:` resolves under nix-mode tool
+# provisioning (what CI selects on NixOS runners), not only under the recipe's
+# default path mode. Needs `repro` and Nix, and realizes every `uses:` tool
+# with Nix, so it is not part of the in-shell test recipes; the
+# `dev-shell-and-packaging` job in ci.yml runs it on every push and pull request.
+verify-recipe-tool-provisioning:
+  bash tests/verify-recipe-tools-resolve-under-nix-provisioning.sh
+
 # The CLI-convention verifier must run the binary Cargo built wherever the
 # target directory is (CARGO_TARGET_DIR or build.target-dir), never a
 # hard-coded `target/debug/` one. Runs the verifier against a stub crate in
