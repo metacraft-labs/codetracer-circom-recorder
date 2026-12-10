@@ -19,7 +19,7 @@ build-release:
 build-decoder:
   cd ../codetracer-trace-format-nim && nimble buildCtPrint
 
-test: build-decoder test-hook-ownership test-portable
+test: build-decoder test-hook-ownership test-portable test-cli-verifier-target-dir
 
 # `test` minus its POSIX-only part, for hosts without POSIX tooling (the
 # Windows lanes of the reprobuild CI workflow run this; Linux and macOS run
@@ -29,6 +29,8 @@ test: build-decoder test-hook-ownership test-portable
 #   `prek` hook manager, which has no Windows package in the build
 #   environment, assert POSIX file modes (0o755) on the installed hooks, and
 #   execute the hooks through `/bin/sh`.
+# - `test-cli-verifier-target-dir`: builds a shadow of the checkout out of
+#   symbolic links, which Git Bash on Windows silently replaces with copies.
 #
 # Everything else `test` runs is here, in the same order.
 #
@@ -43,6 +45,14 @@ test-portable: build-decoder
 # POSIX-only: see `test-portable` above.
 test-hook-ownership:
   python3 -m unittest discover -s tests -p test_canonical_hook_ownership.py
+
+# POSIX-only (see `test-portable` above): runs the CLI-convention verifier
+# from a symlinked shadow of this checkout with CARGO_TARGET_DIR outside it
+# (the caller's, else an empty scratch directory, so it builds the recorder
+# again) and asserts the verifier checks Cargo's build, never a hard-coded
+# `target/debug/` binary.
+test-cli-verifier-target-dir:
+  bash tests/test_cli_verifier_honours_cargo_target_dir.sh
 
 t: test
 
