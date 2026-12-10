@@ -319,9 +319,11 @@ package codetracer_circom_recorder:
     # so it is modelled as its own ``sh.shell`` execute edge rather than
     # dropped — reproducing the repo's full ``just test`` set. The script
     # itself does ``cargo build --locked --quiet`` (a no-op once the
-    # recorder is built), then runs the freshly-built debug binary at
-    # ``target/debug/codetracer-circom-recorder``; ``after`` the cargo
-    # test-run edge preserves canonical full-Cargo-before-CLI ordering.
+    # recorder is built), then runs the freshly-built debug binary through
+    # ``cargo run --locked --quiet --bin codetracer-circom-recorder``, so
+    # it follows whatever target directory Cargo is configured with;
+    # ``after`` the cargo test-run edge preserves canonical
+    # full-Cargo-before-CLI ordering.
     # Non-cacheable: the script inspects a runtime binary via
     # automatic monitoring and asserts on ``--help`` text, so it is
     # re-run every ``repro test`` pass (matching ``just test``).
