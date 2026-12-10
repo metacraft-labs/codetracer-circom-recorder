@@ -13,11 +13,16 @@ host (Nix rewrites sample shebangs per platform), and installing a second Git
 is not possible here. It is not a mock: every command still runs the real Git,
 and the wrapper sets the variable itself, so the installer's isolation of
 GIT_TEMPLATE_DIR cannot strip it, just as it cannot strip a compiled-in path.
+
+PortableConfigNativePython checks the committed config's interpreter request:
+its source shape, and real Prek installing a hook environment under it in a
+private repository, with and without a native Python on PATH.
 """
 from __future__ import annotations
 import importlib.util
 import hashlib
 import os
+import re
 import shlex
 import stat
 from pathlib import Path
@@ -32,6 +37,54 @@ if SPEC is None or SPEC.loader is None:
     raise RuntimeError("missing actual owning installer module")
 INSTALLER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(INSTALLER)
+CONFIG = ROOT / ".pre-commit-config.yaml"
+# Prek 0.2.17's error when a `system` request finds no native interpreter, and
+# its log line when a request that allows downloads retries with a managed
+# CPython (src/languages/python/python.rs at the v0.2.17 tag).
+NATIVE_ONLY_REFUSAL = "No suitable system Python version found and downloads are disabled"
+MANAGED_PYTHON_RETRY = "Retrying venv creation with managed Python downloads"
+
+
+def top_level_block_mapping(text: str, key: str) -> dict[str, str] | None:
+    """Return the `name: scalar` entries of the top-level block mapping `key`.
+
+    The dev shell's python3 has no YAML library, so this reads only the shape
+    the committed config uses: a top-level `key:` line followed by
+    more-indented `name: scalar` lines. Anything else under that key (an
+    inline value, a nested block, a repeated name) raises rather than being
+    guessed at. Returns None when the document has no such top-level key.
+    """
+    entries: dict[str, str] | None = None
+    inside = False
+    indent = None
+    for number, line in enumerate(text.splitlines(), 1):
+        content = re.sub(r"(?:^|\s)#.*", "", line).rstrip()
+        if not content:
+            continue
+        if not line[0].isspace():
+            name, colon, rest = content.partition(":")
+            inside = bool(colon) and name == key
+            if inside:
+                if entries is not None:
+                    raise ValueError(f"line {number}: top-level {key!r} appears twice")
+                if rest.strip():
+                    raise ValueError(f"line {number}: {key!r} is not a block mapping")
+                entries, indent = {}, None
+            continue
+        if not inside:
+            continue
+        stripped = content.lstrip()
+        width = len(content) - len(stripped)
+        indent = width if indent is None else indent
+        name, colon, value = stripped.partition(":")
+        value = value.strip()
+        if (width != indent or not colon or not value or name in entries
+                or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", name)):
+            raise ValueError(f"line {number}: unsupported entry under {key!r}: {line!r}")
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        entries[name] = value
+    return entries
 
 
 class CommonHooksOwnership(unittest.TestCase):
@@ -484,6 +537,137 @@ class SymlinkedTemporaryRootOwnership(CommonHooksOwnership):
         self.assertTrue(alias.is_symlink())
         self.assertNotEqual(alias.resolve(strict=True), alias)
         return alias
+
+
+class PortableConfigNativePython(unittest.TestCase):
+    """The committed config asks Prek for the native Python, never a download.
+
+    Prek 0.2.17 reads `language_version: system` as a request only an
+    installed interpreter can satisfy, one that disallows downloads
+    (src/languages/version.rs at the v0.2.17 tag). When no native interpreter
+    can build a hook environment it then fails, before the retry with a
+    managed CPython download that every other request, the default included,
+    goes on to make (src/languages/python/python.rs). The dev shell's python3
+    is the interpreter the hooks are qualified with, and a downloaded
+    generic-linux CPython does not run on NixOS, so the request belongs in
+    the committed config itself.
+    """
+
+    def test_committed_config_requests_system_python(self) -> None:
+        text = CONFIG.read_text()
+        request = top_level_block_mapping(text, "default_language_version")
+        self.assertIsNotNone(
+            request, "the committed config has no top-level default_language_version")
+        self.assertEqual(
+            request.get("python"), "system",
+            f"default_language_version is {request}, not python: system")
+        # Mutation arm: the committed text with that key deleted reads as no
+        # request at all, so the assertions above cannot pass vacuously.
+        deleted = re.sub(r"(?m)^default_language_version:.*\n(?:(?:[ \t]+.*)?\n)*", "", text)
+        self.assertNotEqual(deleted, text)
+        self.assertIsNone(top_level_block_mapping(deleted, "default_language_version"))
+        # Control: another request is read as itself, comment and quotes aside.
+        self.assertEqual(
+            top_level_block_mapping(
+                "default_language_version:\n  python: 'python3.12'  # pinned\n",
+                "default_language_version"),
+            {"python": "python3.12"})
+
+    def install_probe_hook(self, native_python: str | None) -> tuple[subprocess.CompletedProcess, Path, Path]:
+        """Run genuine `prek install --install-hooks` under the committed request.
+
+        The private repository's config is the committed config's text up to
+        its top-level `repos:` key, so Prek itself reads the committed
+        `default_language_version`, followed by one local `language: python`
+        hook. PATH holds only git, prek and uv, plus native_python as python3
+        when given. The Prek, uv and XDG stores start empty, and every proxy
+        variable names a closed local port, so a download can neither succeed
+        nor reach the network. Returns Prek's result, its store and the PATH
+        directory.
+        """
+        tools = {name: shutil.which(name) for name in ("git", "prek", "uv")}
+        missing = sorted(name for name, path in tools.items() if path is None)
+        if missing:
+            self.fail(f"missing declared native tools: {missing}")
+        temporary = tempfile.TemporaryDirectory(prefix="circom-native-python-")
+        self.addCleanup(temporary.cleanup)
+        base = Path(temporary.name)
+        bindir = base / "bin"
+        bindir.mkdir()
+        for name, path in tools.items():
+            (bindir / name).symlink_to(path)
+        if native_python is not None:
+            (bindir / "python3").symlink_to(native_python)
+        else:
+            for name in ("python3", "python"):
+                self.assertIsNone(
+                    shutil.which(name, path=str(bindir)), f"control: {name} is on the private PATH")
+        committed = CONFIG.read_text()
+        repos = re.search(r"(?m)^repos:[ \t]*(?:#.*)?$", committed)
+        self.assertIsNotNone(repos, "the committed config has no top-level repos key")
+        config = committed[:repos.start()] + (
+            "repos:\n"
+            "  - repo: local\n"
+            "    hooks:\n"
+            "      - id: native-python-request\n"
+            "        name: native python request\n"
+            "        entry: python -c pass\n"
+            "        language: python\n"
+        )
+        env = {
+            key: value for key, value in os.environ.items()
+            if not key.startswith(("GIT_", "UV_", "PREK_", "PYTHON", "VIRTUAL_ENV", "CONDA_"))
+            and key.lower() not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")
+        }
+        for name in (
+            "HOME", "PREK_HOME", "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR",
+            "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME",
+        ):
+            store = base / name.lower()
+            store.mkdir()
+            env[name] = str(store)
+        closed = "http://127.0.0.1:9"
+        env.update(
+            PATH=str(bindir), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+            HTTP_PROXY=closed, HTTPS_PROXY=closed, ALL_PROXY=closed)
+        repo = base / "repo"
+        subprocess.run([tools["git"], "init", "--quiet", str(repo)], env=env, check=True)
+        (repo / ".pre-commit-config.yaml").write_text(config)
+        result = subprocess.run([tools["prek"], "install", "--install-hooks"], cwd=repo, env=env,
+                                capture_output=True, text=True, timeout=300)
+        return result, Path(env["PREK_HOME"]), bindir
+
+    def test_prek_refuses_managed_python_without_native_python(self) -> None:
+        result, store, _ = self.install_probe_hook(None)
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn(NATIVE_ONLY_REFUSAL, output)
+        # Refused before any download was tried: Prek made no interpreter
+        # store and its own log records no managed retry.
+        self.assertFalse(
+            (store / "tools/python").exists(),
+            sorted(str(path) for path in (store / "tools").rglob("*")))
+        log = store / "prek.log"
+        self.assertNotIn(MANAGED_PYTHON_RETRY, log.read_text() if log.is_file() else "")
+
+    def test_prek_builds_hook_environment_on_native_python(self) -> None:
+        # Positive control for the refusal above: the same request, with the
+        # dev shell's python3 on PATH, installs without any download.
+        native = shutil.which("python3")
+        if native is None:
+            self.fail("missing declared native python3")
+        result, store, bindir = self.install_probe_hook(native)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((store / "tools/python").exists())
+        environments = sorted(store.glob("hooks/python-*/pyvenv.cfg"))
+        self.assertEqual(len(environments), 1, environments)
+        settings = dict(line.split(" = ", 1) for line in environments[0].read_text().splitlines()
+                        if " = " in line)
+        version = subprocess.run(
+            [native, "-c", "import platform; print(platform.python_version())"],
+            capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual((settings.get("home"), settings.get("version_info")), (str(bindir), version))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -48,12 +48,30 @@
           rustPlatform = mcl-blockchain.legacyPackages.${system}.rustPlatformStable;
           craneLib = mcl-blockchain.legacyPackages.${system}.craneLib-fenix-stable;
         };
-        # The committed `.pre-commit-config.yaml` is what the pre-commit hook
-        # runs, with the flake's pre-commit: the flake provides the tools, the
-        # committed config provides the rules. git-hooks.nix's own installer
-        # refuses to replace a committed config and then installs nothing.
+        # The git hooks run the committed `.pre-commit-config.yaml` with the
+        # flake's prek: the flake provides the tools, the committed config
+        # provides the rules. They are installed as `just install-hooks`
+        # installs them (tools/install-canonical-hooks.py): prek's own
+        # pre-commit and pre-push hooks, chained under the Reprobuild
+        # dispatchers of the Repro engine REPROBUILD_REPRO names, else of the
+        # `repro` on PATH. pre-commit cannot run that config: it requests the
+        # system Python (see the config's header).
+        #
+        # The hooks never stop the shell from starting. Without an engine
+        # nothing is written; when the installer refuses, the shell says so
+        # and starts anyway. `_own_repo_root` is set by `ownRepoOnly`.
         installGitHooks = ''
-          bash ${./scripts/install-git-hooks.sh} ${pkgs.lib.getExe preCommit.config.package} || exit $?
+          _ct_repro="''${REPROBUILD_REPRO:-$(command -v repro || true)}"
+          if [ -z "$_ct_repro" ]; then
+            echo "git-hooks: no Repro engine (REPROBUILD_REPRO, or repro on PATH), so no git hooks were installed; install them with 'just install-hooks /path/to/repro'." >&2
+          elif ! (
+            cd "$_own_repo_root" &&
+              ${pkgs.python3}/bin/python3 tools/install-canonical-hooks.py --repro "$_ct_repro" --bootstrap-managed &&
+              ${pkgs.python3}/bin/python3 tools/install-canonical-hooks.py --repro "$_ct_repro"
+          ); then
+            echo "git-hooks: installing the git hooks failed (see above); fix that, then re-enter the shell or run 'just install-hooks $_ct_repro'." >&2
+          fi
+          unset _ct_repro
         '';
         # The hooks are installed into
         # `git rev-parse --show-toplevel` of the directory the shell is entered

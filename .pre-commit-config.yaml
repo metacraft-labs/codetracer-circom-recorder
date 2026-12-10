@@ -30,24 +30,25 @@
 # plus the Rust toolchain `just lint` drives). On Windows the same tools come
 # from winget/scoop/chocolatey.
 #
-# NO `default_language_version: python: system` HERE, unlike configs written
-# for prek alone. The commit-time hook runs the flake's pre-commit (4.3.0),
-# which hands `system` to virtualenv as an interpreter name and fails to
-# install the two `language: python` hooks ("failed to find interpreter for
-# Builtin discover of python_spec='system'"), so every commit would fail.
-# Without it both runners build those environments on the dev shell's
-# `python3`; prek reports "Venv created successfully with no downloads".
+# `default_language_version: python: system` makes the `language: python`
+# hooks (pre-commit-hooks' and ban-added-ct-recordings) build their
+# environments on the dev shell's `python3`. prek 0.2.17 reads `system` as a
+# request only an installed interpreter satisfies, so with no native Python on
+# PATH it fails ("No suitable system Python version found and downloads are
+# disabled") instead of downloading a managed CPython, a generic-linux build
+# that cannot run on NixOS. These hooks are therefore installed and run by
+# prek only: pre-commit hands `system` to virtualenv as an interpreter name and
+# cannot install them ("failed to find interpreter for Builtin discover of
+# python_spec='system'"). tests/test_canonical_hook_ownership.py checks the
+# request and prek's refusal.
 #
-# Install:  automatic on dev-shell entry (`nix develop`, direnv):
-#           scripts/install-git-hooks.sh, called from the shellHook in
-#           flake.nix, points `.git/hooks/pre-commit` -- or, under a
-#           Reprobuild dispatcher, its `pre-commit.repro-local` chain -- at
-#           this committed config, run by the flake's pre-commit. The
-#           Reprobuild dispatchers stay in their slots; repair them with
-#           `repro hooks ensure --vcs "$(git rev-parse --show-toplevel)"`.
-#           Outside the dev shell: `prek install --install-hooks`, then the
-#           same `repro hooks ensure --vcs`, which restores the dispatcher and
-#           chains the prek hook as `.git/hooks/pre-commit.repro-local`.
+# Install:  automatic on dev-shell entry (`nix develop`, direnv), with the
+#           installer `just install-hooks /path/to/repro` runs
+#           (tools/install-canonical-hooks.py): prek's own pre-commit and
+#           pre-push hooks, chained as `.git/hooks/<hook>.repro-local` under
+#           the Reprobuild dispatchers. It needs a Repro engine
+#           (REPROBUILD_REPRO, else `repro` on PATH); without one the shell
+#           installs nothing and says so.
 # Run:      prek run --all-files
 #
 # ON NixOS, `uv` MUST BE ON PATH BEFORE PREK INSTALLS OR RUNS THE HOOKS. prek
@@ -68,6 +69,9 @@
 # `./flake.nix` also wires a hook set through git-hooks.nix. That set is NOT
 # installed on commit; it runs wherever the flake's `checks` output is
 # evaluated (`nix flake check`).
+
+default_language_version:
+  python: system
 
 minimum_pre_commit_version: "3.0.0"
 
