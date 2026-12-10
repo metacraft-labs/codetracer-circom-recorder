@@ -697,6 +697,37 @@ template Main() {{
     assert!(is_step(decl[0]));
 }
 
+#[test]
+fn a_component_array_wire_reads_the_loop_variable_of_its_iteration() {
+    let src = format!(
+        "{DOUBLE}\
+template Main() {{
+    signal output y0;
+    signal output y1;
+    signal output y2;
+    signal output total;
+    component s[3];
+    for (var i = 0; i < 3; i++) {{
+        s[i] = Double();
+        s[i].x <== i + 2;
+    }}
+    y0 <== s[0].y;
+    y1 <== s[1].y;
+    y2 <== s[2].y;
+    total <== s[0].y + s[1].y + s[2].y;
+}}
+"
+    );
+    let r = eval(&src, "Main");
+    // As in Circom, element i is wired with `i + 2` at iteration i
+    // (2, 3 and 4), and doubles it.
+    assert_eq!(
+        [output(&r, "y0"), output(&r, "y1"), output(&r, "y2")],
+        [4, 6, 8]
+    );
+    assert_eq!(output(&r, "total"), 18);
+}
+
 // ---------------------------------------------------------------------------
 // Buses
 // ---------------------------------------------------------------------------

@@ -1689,11 +1689,14 @@ pub fn evaluate_template(template: &Template, ctx: &EvalContext) -> EvalResult {
     // `signal` assignments feed chained sub-components accurately (e.g.
     // `batch_total <== ledger.total_payout; vault.batch_total <== batch_total;`).
     let mut prepass_env = env.clone();
+    let mut block_vars: std::collections::HashSet<String> = std::collections::HashSet::new();
+    collect_block_vars(&template.body, false, &mut block_vars);
     let mut comp_decls: Vec<(String, String, Vec<i64>)> = Vec::new();
     let mut comp_wires_exprs: HashMap<String, Vec<(String, Expr)>> = HashMap::new();
     collect_components_with_wires(
         &template.body,
         &mut prepass_env,
+        &block_vars,
         &mut comp_decls,
         &mut comp_wires_exprs,
     );
@@ -1846,9 +1849,19 @@ pub fn evaluate_template(template: &Template, ctx: &EvalContext) -> EvalResult {
 /// `mul2.in <== add5.y` gets a non-zero value (the read of
 /// `add5.y` needs add5's body to have been folded into the env
 /// first).
+///
+/// The caller evaluates those wires against the env of its top-level
+/// walk, which never enters a loop or an `if` block and so never sees
+/// the values such a block gives a loop variable or a `var` declared in
+/// it (`block_vars`, see `collect_block_vars`).  A wire into a
+/// component-array element, typically made inside a loop, is therefore
+/// stored with those vars bound to their values at the wire (see
+/// `bind_vars`); every other name in it is still read when the element
+/// is evaluated.
 fn collect_components_with_wires(
     stmts: &[Stmt],
     env: &mut HashMap<String, Value>,
+    block_vars: &std::collections::HashSet<String>,
     comp_decls: &mut Vec<(String, String, Vec<i64>)>,
     comp_wires: &mut HashMap<String, Vec<(String, Expr)>>,
 ) {
@@ -1931,7 +1944,9 @@ fn collect_components_with_wires(
                         // `arr[i].signal <== expr;` — resolve the
                         // index against the current env so we route
                         // the wire to the right synthetic
-                        // "arr[<idx>]" component slot.
+                        // "arr[<idx>]" component slot, and bind the
+                        // loop variable (and any other block-only var)
+                        // in `expr` to its value at this iteration.
                         if let Expr::Index(arr_box, idx_expr) = box_lhs.as_ref() {
                             if let Expr::Ident(arr_name) = arr_box.as_ref() {
                                 let idx = eval_expr(idx_expr, env)
@@ -1941,7 +1956,7 @@ fn collect_components_with_wires(
                                 comp_wires
                                     .entry(synthetic)
                                     .or_default()
-                                    .push((signal.clone(), rhs.clone()));
+                                    .push((signal.clone(), bind_vars(rhs, env, block_vars)));
                                 continue;
                             }
                         }
@@ -1978,9 +1993,13 @@ fn collect_components_with_wires(
             } => {
                 let c = eval_expr(cond, env).and_then(|v| v.as_int()).unwrap_or(0);
                 if c != 0 {
-                    collect_components_with_wires(then_block, env, comp_decls, comp_wires);
+                    collect_components_with_wires(
+                        then_block, env, block_vars, comp_decls, comp_wires,
+                    );
                 } else {
-                    collect_components_with_wires(else_block, env, comp_decls, comp_wires);
+                    collect_components_with_wires(
+                        else_block, env, block_vars, comp_decls, comp_wires,
+                    );
                 }
             }
             Stmt::For {
@@ -2009,7 +2028,7 @@ fn collect_components_with_wires(
                     if c == 0 {
                         break;
                     }
-                    collect_components_with_wires(body, env, comp_decls, comp_wires);
+                    collect_components_with_wires(body, env, block_vars, comp_decls, comp_wires);
                     let mut update_evt = Vec::new();
                     eval_stmt(update, env, &mut update_evt, &empty_ctx, &empty_bool);
                     iterations += 1;
@@ -2017,6 +2036,75 @@ fn collect_components_with_wires(
             }
             _ => {}
         }
+    }
+}
+
+/// Collect into `out` the vars whose values come from a loop or an `if`
+/// block: each `for` loop's variable (declared by its init, or a `var`
+/// declared earlier that its init assigns) and every `var` declared
+/// inside a loop or `if` body.  `in_block` is false for the template
+/// body itself.
+fn collect_block_vars(stmts: &[Stmt], in_block: bool, out: &mut std::collections::HashSet<String>) {
+    for s in stmts {
+        match s {
+            Stmt::VarDecl { name, .. } if in_block => {
+                out.insert(name.clone());
+            }
+            Stmt::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                collect_block_vars(then_block, true, out);
+                collect_block_vars(else_block, true, out);
+            }
+            Stmt::For {
+                init, update, body, ..
+            } => {
+                for clause in [init.as_ref(), update.as_ref()] {
+                    if let Stmt::VarDecl { name, .. }
+                    | Stmt::Assign {
+                        lhs: Expr::Ident(name),
+                        ..
+                    } = clause
+                    {
+                        out.insert(name.clone());
+                    }
+                }
+                collect_block_vars(body, true, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Copy of `e` with every identifier in `vars` that `env` binds to an
+/// integer replaced by that integer (a literal that may be negative:
+/// the copy is only evaluated).  Every other name — signals, component
+/// members, other vars, function names — is kept, to be read when the
+/// copy is evaluated.
+fn bind_vars(
+    e: &Expr,
+    env: &HashMap<String, Value>,
+    vars: &std::collections::HashSet<String>,
+) -> Expr {
+    let bind = |b: &Expr| Box::new(bind_vars(b, env, vars));
+    match e {
+        Expr::Ident(name) if vars.contains(name) => match env.get(name) {
+            Some(Value::Int(v)) => Expr::Int(*v),
+            _ => e.clone(),
+        },
+        Expr::Int(_) | Expr::Ident(_) => e.clone(),
+        Expr::Member(b, name) => Expr::Member(bind(b), name.clone()),
+        Expr::Index(b, idx) => Expr::Index(bind(b), bind(idx)),
+        Expr::Binary(op, l, r) => Expr::Binary(*op, bind(l), bind(r)),
+        Expr::Unary(op, b) => Expr::Unary(*op, bind(b)),
+        Expr::Ternary(c, t, f) => Expr::Ternary(bind(c), bind(t), bind(f)),
+        Expr::Paren(b) => Expr::Paren(bind(b)),
+        Expr::Call(name, args) => Expr::Call(
+            name.clone(),
+            args.iter().map(|a| bind_vars(a, env, vars)).collect(),
+        ),
     }
 }
 
