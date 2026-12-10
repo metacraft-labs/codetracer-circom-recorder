@@ -2815,15 +2815,17 @@ fn execute_function_stmt(
             let c = eval_expr_with_fns(cond, env, Some(fns))
                 .and_then(|v| v.as_int())
                 .unwrap_or(0);
-            if c != 0 {
-                execute_function_body(then_block, env, fns)
-                    .filter(|v| !matches!(v, Value::Int(0)))
-                    .or(None)
-            } else {
-                execute_function_body(else_block, env, fns)
-                    .filter(|v| !matches!(v, Value::Int(0)))
-                    .or(None)
+            // Run the taken branch as the `For` arm runs its body: a
+            // `return` in it, `return 0;` included, ends the function, and
+            // a branch without one falls through.  Not through
+            // `execute_function_body`, whose "no return" is `Some(0)`.
+            let branch = if c != 0 { then_block } else { else_block };
+            for s in branch {
+                if let Some(ret) = execute_function_stmt(s, env, fns) {
+                    return Some(ret);
+                }
             }
+            None
         }
         Stmt::For {
             init,

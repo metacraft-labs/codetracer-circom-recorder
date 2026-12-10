@@ -785,3 +785,42 @@ template T() {
     assert_eq!(output(&r, "d"), 4);
     assert_eq!(output(&r, "e"), 190);
 }
+
+/// Circom: "The execution of the return statement returns the control to the
+/// caller of the function." That holds for `return 0;` too, in either branch of
+/// an `if`; a taken branch without a `return` falls through to what follows.
+#[test]
+fn a_return_0_inside_an_if_returns_0_from_the_function() {
+    let src = "\
+function f(x) {
+    if (x == 0) {
+        return 0;
+    }
+    return 7;
+}
+function g(x) {
+    var y = 0;
+    if (x != 0) {
+        y = 1;
+    } else {
+        return 0;
+    }
+    return 7 + y;
+}
+template T() {
+    signal output f0;
+    signal output f1;
+    signal output g0;
+    signal output g1;
+    f0 <== f(0);
+    f1 <== f(1);
+    g0 <== g(0);
+    g1 <== g(1);
+}
+";
+    let r = eval(src, "T");
+    assert_eq!(output(&r, "f0"), 0, "f(0) returns from the then-branch");
+    assert_eq!(output(&r, "f1"), 7, "f(1) skips the if");
+    assert_eq!(output(&r, "g0"), 0, "g(0) returns from the else-branch");
+    assert_eq!(output(&r, "g1"), 8, "g(1) falls through its then-branch");
+}
