@@ -1,0 +1,1298 @@
+# Gate log 1 — codetracer-circom-recorder integrator run (cloud-land-2)
+date: 2026-12-10T11:35:28Z
+git rev-parse HEAD: 02c925d30f6846615a14f9f8df8533b5a0779025
+git rev-parse HEAD^{tree}: 18d169c06564ba38328f8eef6da56f3770616cd2
+base agents: 5b3ab3acebe753b1895f65096673e554b7cac007
+merged: claude/mutation-tests-circom-recorder-qt25zj@764761ffb80e8be54fec6a5dee3322093ca35366
+sibling ../codetracer-trace-format: dc4991ad078599fc6187bdf466b10d4da5b43f27 (repro.lock pin)
+sibling ../codetracer-trace-format-nim: df5d2d021c5273b422e9757c18cf465101369961 (repro.lock pin)
+dev shell: nix develop (flake.nix/flake.lock of HEAD, github inputs overridden to git+https at the locked revs, --no-write-lock-file), profile /root/devshell/profile
+repro: /root/gcroots/repro/bin/repro (repro 0.2.38); built from reprobuild@988974bf (metacraft-github-actions pins/reprobuild.json)
+toolchain: rustc 1.91.1 (ed61e7d7e 2025-11-07) (built from a source tarball); cargo 1.91.0 (ea2d97820 2025-10-10); Nim Compiler Version 2.2.4 [Linux: amd64]; just just 1.43.1; prek prek 0.2.17
+nproc: 4
+
+================================================================
+STEP: prepare-ci (just prepare-ci)
+CMD : env GITHUB_WORKSPACE=/home/user/codetracer-circom-recorder nix develop /root/devshell/profile -c just prepare-ci
+HEAD: 02c925d30f6846615a14f9f8df8533b5a0779025  TREE: 18d169c06564ba38328f8eef6da56f3770616cd2
+START: 2026-12-10T11:35:51Z
+================================================================
+CodeTracer Circom Recorder dev shell
+    Prompt: No local packages.json found, download it from internet? -> [forced yes]
+Downloading Official package list
+    Success Package list downloaded.
+Downloading https://github.com/status-im/nim-stew using git
+      Info: Using the 'GITHUB_TOKEN' environment variable for GitHub API Token.
+    Warning Error getting official releases from github
+Downloading https://github.com/arnetheduck/nim-results using git
+     Info:  Ignoring results:0.4.0 because out of range >= 0.5.0
+Downloading https://github.com/status-im/nim-unittest2 using git
+     Info:  Ignoring unittest2:0.2.6 because out of range >= 0.3.0
+     Info:  Ignoring unittest2:0.2.5 because out of range >= 0.3.0
+     Info:  Ignoring unittest2:0.2.4 because out of range >= 0.3.0
+Downloading https://github.com/arnetheduck/nim-results using git
+Downloading https://github.com/arnetheduck/nim-results using git
+Hint: used config file '/nix/store/hpi9hfscyvn2glr6ps8z8ziv9570r3c8-x86_64-unknown-linux-gnu-nim-wrapper-2.2.4/etc/nim/nim.cfg' [Conf]
+Hint: used config file '/nix/store/hpi9hfscyvn2glr6ps8z8ziv9570r3c8-x86_64-unknown-linux-gnu-nim-wrapper-2.2.4/etc/nim/config.nims' [Conf]
+Hint: used config file '/home/user/codetracer-trace-format-nim/nim.cfg' [Conf]
+Hint: used config file '/home/user/codetracer-trace-format-nim/config.nims' [Conf]
+....................................................................................................................................
+/home/user/codetracer-trace-format-nim/src/codetracer_ctfs/live_page.nim(1178, 6) Hint: 'clearUsed' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_ctfs/live_page.nim(65, 13) Warning: imported and not used: 'widestrs' [UnusedImport]
+..............
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1012, 6) Hint: 'appendU16LE' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1016, 6) Hint: 'appendU32LE' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1022, 6) Hint: 'appendVarintStr' is declared but not used [XDeclaredButNotUsed]
+.......
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/record_chunk.nim(25, 27) Warning: imported and not used: 'types' [UnusedImport]
+....
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/cbor.nim(91, 3) Hint: 'CborKey0' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(452, 9) Hint: 'vid' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(453, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(462, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(480, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(481, 9) Hint: 'index' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(482, 9) Hint: 'itemPlace' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(487, 9) Hint: 'id' is declared but not used [XDeclaredButNotUsed]
+..............
+/home/user/codetracer-trace-format-nim/src/codetracer_ctfs/cow_btree.nim(86, 3) Hint: 'HeaderTotal' is declared but not used [XDeclaredButNotUsed]
+.......
+/home/user/codetracer-trace-format-nim/src/codetracer_ct_print.nim(64, 6) Hint: 'dataToJsonValue' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_ct_print.nim(26, 43) Warning: imported and not used: 'base64' [UnusedImport]
+CC: pebffvat_fgngr
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@ssystem@sexceptions.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@sdigitsutils.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@sstd@sassertions.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@sdragonbox.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@sstd@sformatfloat.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@sstd@sobjectdollar.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@ssystem@sdollars.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@sstd@stypedthreads.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@sstd@ssyncio.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@ssystem.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@spure@sparseutils.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@spure@smath.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@spure@salgorithm.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@spure@sunicode.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@spure@sstrutils.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@soscommon.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@sospaths2.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@spure@soptions.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@spure@stimes.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@sstd@senvvars.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@sstd@scmdline.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@spure@sos.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@spure@sparseopt.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@spure@shashes.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@spure@scollections@stables.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@spure@sstreams.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@spure@slexbase.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@spure@sparsejson.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@spure@sjson.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@spure@sbase64.nim
+CC: @m..@s..@s..@s..@sroot@s.nimble@spkgs2@sresults-0.5.1-a9c011f74bc9ed5c91103917b9f382b12e82a9e7@sresults.nim
+CC: @mcodetracer_ctfs@ssha256.nim
+CC: @mcodetracer_ctfs@slive_page.nim
+CC: @mcodetracer_ctfs@stypes.nim
+CC: @mcodetracer_ctfs@sbase40.nim
+CC: @mcodetracer_ctfs@sinterning_set.nim
+CC: @mcodetracer_ctfs@scontainer.nim
+CC: @mcodetracer_ctfs@smember_view.nim
+CC: @mcodetracer_ctfs@svariable_record_table.nim
+CC: @mcodetracer_trace_types.nim
+CC: @mcodetracer_trace_writer@svarint.nim
+CC: @mcodetracer_trace_writer@suuid_v7.nim
+CC: @mcodetracer_trace_writer@smeta_dat.nim
+CC: @mcodetracer_trace_writer@sentry_identity.nim
+CC: @mcodetracer_trace_writer@sinterning_table.nim
+CC: @mcodetracer_ctfs@szstd_bindings.nim
+CC: @mcodetracer_ctfs@schunk_cache.nim
+CC: @mcodetracer_trace_writer@srecord_chunk.nim
+CC: @mcodetracer_trace_writer@sstep_encoding.nim
+CC: @mcodetracer_trace_writer@sexec_stream.nim
+CC: @mcodetracer_trace_writer@scbor.nim
+CC: @mcodetracer_trace_writer@svalue_stream.nim
+CC: @mcodetracer_trace_writer@scall_stream.nim
+CC: @mcodetracer_trace_writer@sio_event_stream.nim
+CC: @mcodetracer_trace_writer@sglobal_line_index.nim
+CC: @mcodetracer_ctfs@scompact.nim
+CC: @mcodetracer_trace_writer@snew_trace_reader.nim
+CC: @mcodetracer_trace_writer@smeta_flags_json.nim
+CC: @mcodetracer_trace_writer@ssource_reload_json.nim
+CC: @m..@s..@s..@s..@snix@sstore@sn1hnq2il7mrb1wpbnhkxnda9pkfj6zxl-nim-unwrapped-2.2.4@snim@slib@spure@scollections@ssets.nim
+CC: @mcodetracer_ctfs@scow_btree.nim
+CC: @mcodetracer_trace_writer@scorrmark_builder.nim
+CC: @mcodetracer_trace_writer@sspan_stream.nim
+CC: @mcodetracer_trace_writer@smulti_stream_writer.nim
+CC: @mcodetracer_trace_writer@sunsigned_json.nim
+CC: @mcodetracer_trace_writer@sstreamed_json.nim
+CC: @mcodetracer_trace_writer@sfull_document_json.nim
+CC: @mnative_decoder.nim
+CC: @mcodetracer_ct_print.nim
+Hint:  [Link]
+Hint: mm: arc; threads: on; opt: speed; options: -d:release
+115755 lines; 10.518s; 274.27MiB peakmem; proj: /home/user/codetracer-trace-format-nim/src/codetracer_ct_print.nim; out: /home/user/codetracer-trace-format-nim/ct-print [SuccessX]
+----------------------------------------------------------------
+END: 2026-12-10T11:36:19Z  STEP: prepare-ci (just prepare-ci)  EXIT: 0  DURATION: 28s
+TREE CLEAN: 0 modified tracked files
+
+================================================================
+STEP: lint (just lint)
+CMD : nix develop /root/devshell/profile -c just lint
+HEAD: 02c925d30f6846615a14f9f8df8533b5a0779025  TREE: 18d169c06564ba38328f8eef6da56f3770616cd2
+START: 2026-12-10T11:36:19Z
+================================================================
+CodeTracer Circom Recorder dev shell
+python3 -m unittest discover -s tests -p test_canonical_hook_ownership.py
+..prek installed at `.git/hooks/pre-commit`
+......................prek installed at `.git/hooks/pre-commit`
+....................
+----------------------------------------------------------------------
+Ran 44 tests in 17.572s
+
+OK
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded allocator-api2 v0.2.21
+  Downloaded byteorder v1.5.0
+  Downloaded adler2 v2.0.1
+  Downloaded arbitrary v1.4.2
+  Downloaded anstyle-parse v1.0.0
+  Downloaded cranelift-control v0.116.1
+  Downloaded directories-next v2.0.0
+  Downloaded debugid v0.8.0
+  Downloaded crypto-common v0.1.7
+  Downloaded cpufeatures v0.2.17
+  Downloaded cfg-if v1.0.4
+  Downloaded block-buffer v0.10.4
+  Downloaded ciborium-ll v0.2.2
+  Downloaded fxhash v0.2.1
+  Downloaded clap_lex v1.1.0
+  Downloaded anstyle v1.0.14
+  Downloaded idna_adapter v1.2.2
+  Downloaded ident_case v1.0.1
+  Downloaded fscommon v0.1.1
+  Downloaded equivalent v1.0.2
+  Downloaded hex v0.4.3
+  Downloaded id-arena v2.3.0
+  Downloaded is_terminal_polyfill v1.70.2
+  Downloaded iana-time-zone v0.1.65
+  Downloaded ittapi v0.4.0
+  Downloaded leb128fmt v0.1.0
+  Downloaded icu_normalizer_data v2.3.0
+  Downloaded icu_properties v2.3.0
+  Downloaded litemap v0.8.3
+  Downloaded itertools v0.12.1
+  Downloaded memfd v0.6.5
+  Downloaded log v0.4.29
+  Downloaded gimli v0.31.1
+  Downloaded icu_normalizer v2.3.0
+  Downloaded chrono v0.4.44
+  Downloaded rustls-pki-types v1.15.1
+  Downloaded serde_with_macros v3.18.0
+  Downloaded serde_repr v0.1.20
+  Downloaded subtle v2.6.1
+  Downloaded sptr v0.3.2
+  Downloaded trait-variant v0.1.2
+  Downloaded toml_write v0.1.2
+  Downloaded memchr v2.8.0
+  Downloaded toml_datetime v0.6.11
+  Downloaded utf8parse v0.2.2
+  Downloaded utf8_iter v1.0.4
+  Downloaded version_check v0.9.5
+  Downloaded unicode-ident v1.0.24
+  Downloaded urlencoding v2.1.3
+  Downloaded uuid v1.23.0
+  Downloaded linux-raw-sys v0.4.15
+  Downloaded wasmtime-cache v29.0.1
+  Downloaded regalloc2 v0.11.2
+  Downloaded rustls v0.23.45
+  Downloaded schemars v1.2.1
+  Downloaded zerovec-derive v0.11.6
+  Downloaded zstd-safe v7.2.4
+  Downloaded wasmtime-wit-bindgen v29.0.1
+  Downloaded url v2.5.8
+  Downloaded wasmparser v0.221.3
+  Downloaded wasm-encoder v0.245.1
+  Downloaded wasmtime-component-macro v29.0.1
+  Downloaded wasmparser v0.245.1
+  Downloaded zerotrie v0.2.5
+  Downloaded wit-parser v0.221.3
+  Downloaded zerocopy v0.8.48
+  Downloaded zerocopy-derive v0.8.48
+  Downloaded zlib-rs v0.6.8
+  Downloaded zerovec v0.11.8
+  Downloaded wasmtime-cranelift v29.0.1
+  Downloaded winch-codegen v29.0.1
+  Downloaded winnow v0.7.15
+  Downloaded wast v245.0.1
+  Downloaded webpki-roots v1.0.9
+  Downloaded wasmtime-environ v29.0.1
+  Downloaded wasmtime v29.0.1
+  Downloaded indenter v0.3.4
+  Downloaded wasm-encoder v0.221.3
+  Downloaded unicode-width v0.2.2
+  Downloaded ureq v2.12.1
+  Downloaded wasmtime-slab v29.0.1
+  Downloaded wasmtime-fiber v29.0.1
+  Downloaded zstd v0.13.3
+  Downloaded zmij v1.0.21
+  Downloaded zeroize v1.9.0
+  Downloaded zeekstd v0.6.2
+  Downloaded yoke v0.8.3
+  Downloaded writeable v0.6.4
+  Downloaded webpki-roots v0.26.11
+  Downloaded wat v1.245.1
+  Downloaded wasmtime-winch v29.0.1
+  Downloaded wasmtime-jit-icache-coherence v29.0.1
+  Downloaded wasmtime-jit-debug v29.0.1
+  Downloaded wasmtime-component-util v29.0.1
+  Downloaded time v0.3.47
+  Downloaded syn v3.0.6
+  Downloaded syn v2.0.117
+  Downloaded zerofrom-derive v0.1.8
+  Downloaded zerofrom v0.1.8
+  Downloaded yoke-derive v0.8.3
+  Downloaded wasmtime-versioned-export-macros v29.0.1
+  Downloaded wasmtime-math v29.0.1
+  Downloaded typenum v1.19.0
+  Downloaded toml_edit v0.22.27
+  Downloaded serde_with v3.18.0
+  Downloaded serde_json v1.0.149
+  Downloaded serde v1.0.228
+  Downloaded rustix v1.1.4
+  Downloaded schemars v0.9.0
+  Downloaded rustls-webpki v0.103.15
+  Downloaded ring v0.17.14
+  Downloaded rustix v0.38.44
+  Downloaded rayon v1.11.0
+  Downloaded object v0.36.7
+  Downloaded zstd-sys v2.0.16+zstd.1.5.7
+  Downloaded rayon-core v1.13.0
+  Downloaded num-bigint v0.4.6
+  Downloaded miniz_oxide v0.9.1
+  Downloaded linux-raw-sys v0.12.1
+  Downloaded wasmtime-asm-macros v29.0.1
+  Downloaded wasmprinter v0.221.3
+  Downloaded untrusted v0.9.0
+  Downloaded unicode-xid v0.2.6
+  Downloaded toml v0.8.23
+  Downloaded tinystr v0.8.4
+  Downloaded time-macros v0.2.27
+  Downloaded time-core v0.1.8
+  Downloaded thiserror-impl v2.0.18
+  Downloaded thiserror-impl v1.0.69
+  Downloaded thiserror v2.0.18
+  Downloaded thiserror v1.0.69
+  Downloaded termcolor v1.4.1
+  Downloaded tempfile v3.27.0
+  Downloaded target-lexicon v0.13.5
+  Downloaded synstructure v0.14.0
+  Downloaded strsim v0.11.1
+  Downloaded stable_deref_trait v1.2.1
+  Downloaded shlex v1.3.0
+  Downloaded sha2 v0.10.9
+  Downloaded serde_core v1.0.228
+  Downloaded smallvec v1.15.1
+  Downloaded simd-adler32 v0.3.10
+  Downloaded serde_spanned v0.6.9
+  Downloaded serde_derive v1.0.228
+  Downloaded serde_derive_internals v0.29.1
+  Downloaded semver v1.0.27
+  Downloaded schemars_derive v0.8.22
+  Downloaded schemars v0.8.22
+  Downloaded rustc-hash v2.1.2
+  Downloaded rustc-demangle v0.1.27
+  Downloaded quote v1.0.45
+  Downloaded libm v0.2.16
+  Downloaded libc v0.2.183
+  Downloaded ref-cast-impl v1.0.25
+  Downloaded ref-cast v1.0.25
+  Downloaded pulley-interpreter v29.0.1
+  Downloaded proc-macro2 v1.0.106
+  Downloaded powerfmt v0.2.0
+  Downloaded potential_utf v0.1.6
+  Downloaded postcard v1.1.3
+  Downloaded pkg-config v0.3.32
+  Downloaded percent-encoding v2.3.2
+  Downloaded paste v1.0.15
+  Downloaded once_cell v1.21.4
+  Downloaded num-traits v0.2.19
+  Downloaded num-integer v0.1.46
+  Downloaded num-derive v0.4.2
+  Downloaded num-conv v0.2.1
+  Downloaded ittapi-sys v0.4.0
+  Downloaded encoding_rs v0.8.35
+  Downloaded cranelift-codegen v0.116.1
+  Downloaded icu_properties_data v2.3.0
+  Downloaded clap_builder v4.6.0
+  Downloaded capnp v0.24.1
+  Downloaded indexmap v2.13.0
+  Downloaded idna v1.1.0
+  Downloaded hashbrown v0.16.1
+  Downloaded hashbrown v0.15.5
+  Downloaded hashbrown v0.14.5
+  Downloaded hashbrown v0.12.3
+  Downloaded bumpalo v3.20.2
+  Downloaded flate2 v1.1.10
+  Downloaded base64 v0.22.1
+  Downloaded icu_locale_core v2.3.0
+  Downloaded icu_collections v2.3.0
+  Downloaded half v2.7.1
+  Downloaded darling_core v0.23.0
+  Downloaded crossbeam-utils v0.8.21
+  Downloaded cranelift-isle v0.116.1
+  Downloaded cranelift-frontend v0.116.1
+  Downloaded cranelift-codegen-meta v0.116.1
+  Downloaded cpp_demangle v0.4.5
+  Downloaded cc v1.2.58
+  Downloaded base64 v0.21.7
+  Downloaded leb128 v0.2.5
+  Downloaded jobserver v0.1.34
+  Downloaded indexmap v1.9.3
+  Downloaded icu_provider v2.3.1
+  Downloaded getrandom v0.4.2
+  Downloaded clap v4.6.0
+  Downloaded anyhow v1.0.102
+  Downloaded itoa v1.0.18
+  Downloaded getrandom v0.2.17
+  Downloaded foldhash v0.1.5
+  Downloaded eyre v0.6.12
+  Downloaded darling v0.23.0
+  Downloaded crossbeam-epoch v0.9.18
+  Downloaded bitflags v2.11.0
+  Downloaded deranged v0.5.8
+  Downloaded clap_derive v4.6.0
+  Downloaded ciborium v0.2.2
+  Downloaded cbor4ii v1.2.2
+  Downloaded capnpc v0.24.1
+  Downloaded autocfg v1.5.0
+  Downloaded async-trait v0.1.89
+  Downloaded ahash v0.8.12
+  Downloaded addr2line v0.24.2
+  Downloaded generic-array v0.14.7
+  Downloaded fxprof-processed-profile v0.6.0
+  Downloaded find-msvc-tools v0.1.9
+  Downloaded fallible-iterator v0.3.0
+  Downloaded either v1.15.0
+  Downloaded displaydoc v0.2.7
+  Downloaded crc32fast v1.5.0
+  Downloaded cranelift-entity v0.116.1
+  Downloaded cranelift-bforest v0.116.1
+  Downloaded anstream v1.0.0
+  Downloaded form_urlencoded v1.2.2
+  Downloaded embedded-io v0.7.1
+  Downloaded embedded-io v0.4.0
+  Downloaded dyn-clone v1.0.20
+  Downloaded digest v0.10.7
+  Downloaded crossbeam-deque v0.8.6
+  Downloaded fastrand v2.3.0
+  Downloaded embedded-io v0.6.1
+  Downloaded darling_macro v0.23.0
+  Downloaded heck v0.5.0
+  Downloaded errno v0.3.14
+  Downloaded dirs-sys-next v0.1.2
+  Downloaded cranelift-native v0.116.1
+  Downloaded cranelift-codegen-shared v0.116.1
+  Downloaded cranelift-bitset v0.116.1
+  Downloaded colorchoice v1.0.5
+  Downloaded ciborium-io v0.2.2
+  Downloaded anstyle-query v1.1.5
+  Downloaded cobs v0.3.0
+   Compiling proc-macro2 v1.0.106
+   Compiling unicode-ident v1.0.24
+   Compiling quote v1.0.45
+   Compiling serde_core v1.0.228
+   Compiling libc v0.2.183
+   Compiling syn v2.0.117
+    Checking cfg-if v1.0.4
+   Compiling serde v1.0.228
+   Compiling jobserver v0.1.34
+   Compiling shlex v1.3.0
+   Compiling find-msvc-tools v0.1.9
+   Compiling cc v1.2.58
+   Compiling serde_derive v1.0.228
+   Compiling syn v3.0.6
+   Compiling version_check v0.9.5
+   Compiling synstructure v0.14.0
+   Compiling zmij v1.0.21
+    Checking memchr v2.8.0
+   Compiling zerofrom-derive v0.1.8
+   Compiling serde_json v1.0.149
+   Compiling yoke-derive v0.8.3
+    Checking zerofrom v0.1.8
+    Checking smallvec v1.15.1
+    Checking stable_deref_trait v1.2.1
+    Checking log v0.4.29
+    Checking yoke v0.8.3
+   Compiling pkg-config v0.3.32
+   Compiling anyhow v1.0.102
+    Checking hashbrown v0.16.1
+    Checking once_cell v1.21.4
+    Checking equivalent v1.0.2
+   Compiling zstd-sys v2.0.16+zstd.1.5.7
+    Checking indexmap v2.13.0
+   Compiling zerovec-derive v0.11.6
+    Checking bitflags v2.11.0
+   Compiling zerocopy v0.8.48
+    Checking zerovec v0.11.8
+   Compiling displaydoc v0.2.7
+   Compiling zerocopy-derive v0.8.48
+   Compiling crc32fast v1.5.0
+   Compiling typenum v1.19.0
+   Compiling getrandom v0.4.2
+   Compiling generic-array v0.14.7
+    Checking itoa v1.0.18
+    Checking foldhash v0.1.5
+   Compiling strsim v0.11.1
+   Compiling autocfg v1.5.0
+   Compiling ident_case v1.0.1
+   Compiling darling_core v0.23.0
+   Compiling num-traits v0.2.19
+    Checking hashbrown v0.15.5
+    Checking tinystr v0.8.4
+    Checking allocator-api2 v0.2.21
+    Checking litemap v0.8.3
+   Compiling zstd-safe v7.2.4
+    Checking writeable v0.6.4
+   Compiling cranelift-isle v0.116.1
+    Checking icu_locale_core v2.3.0
+   Compiling darling_macro v0.23.0
+    Checking bumpalo v3.20.2
+    Checking uuid v1.23.0
+    Checking zerotrie v0.2.5
+    Checking potential_utf v0.1.6
+   Compiling ahash v0.8.12
+    Checking cranelift-bitset v0.116.1
+   Compiling wasmtime-versioned-export-macros v29.0.1
+   Compiling target-lexicon v0.13.5
+   Compiling cranelift-codegen-shared v0.116.1
+   Compiling thiserror v2.0.18
+   Compiling icu_properties_data v2.3.0
+    Checking utf8_iter v1.0.4
+   Compiling icu_normalizer_data v2.3.0
+    Checking icu_collections v2.3.0
+   Compiling cranelift-codegen-meta v0.116.1
+    Checking cranelift-entity v0.116.1
+    Checking icu_provider v2.3.1
+   Compiling darling v0.23.0
+    Checking block-buffer v0.10.4
+    Checking crypto-common v0.1.7
+    Checking gimli v0.31.1
+   Compiling ring v0.17.14
+   Compiling thiserror-impl v2.0.18
+   Compiling serde_derive_internals v0.29.1
+   Compiling schemars v0.8.22
+    Checking zeroize v1.9.0
+   Compiling crossbeam-utils v0.8.21
+    Checking base64 v0.22.1
+    Checking rustls-pki-types v1.15.1
+   Compiling schemars_derive v0.8.22
+   Compiling cranelift-codegen v0.116.1
+    Checking digest v0.10.7
+   Compiling serde_with_macros v3.18.0
+   Compiling wasmparser v0.221.3
+    Checking arbitrary v1.4.2
+   Compiling rustix v0.38.44
+    Checking cpufeatures v0.2.17
+   Compiling object v0.36.7
+    Checking dyn-clone v1.0.20
+    Checking rustc-hash v2.1.2
+    Checking regalloc2 v0.11.2
+    Checking sha2 v0.10.9
+    Checking cranelift-control v0.116.1
+    Checking icu_normalizer v2.3.0
+    Checking icu_properties v2.3.0
+    Checking hashbrown v0.14.5
+    Checking serde_with v3.18.0
+    Checking cobs v0.3.0
+    Checking zstd v0.13.3
+    Checking cranelift-bforest v0.116.1
+    Checking getrandom v0.2.17
+   Compiling serde_repr v0.1.20
+   Compiling num-derive v0.4.2
+    Checking semver v1.0.27
+   Compiling cpp_demangle v0.4.5
+   Compiling rustix v1.1.4
+    Checking untrusted v0.9.0
+   Compiling heck v0.5.0
+    Checking linux-raw-sys v0.4.15
+    Checking codetracer_trace_types v0.19.0 (/home/user/codetracer-trace-format/codetracer_trace_types)
+    Checking crossbeam-epoch v0.9.18
+    Checking postcard v1.1.3
+    Checking idna_adapter v1.2.2
+    Checking toml_datetime v0.6.11
+    Checking serde_spanned v0.6.9
+   Compiling ittapi-sys v0.4.0
+    Checking leb128 v0.2.5
+    Checking termcolor v1.4.1
+    Checking utf8parse v0.2.2
+   Compiling unicode-xid v0.2.6
+   Compiling id-arena v2.3.0
+   Compiling rustls v0.23.45
+    Checking winnow v0.7.15
+    Checking either v1.15.0
+    Checking toml_write v0.1.2
+    Checking simd-adler32 v0.3.10
+    Checking leb128fmt v0.1.0
+   Compiling thiserror v1.0.69
+    Checking adler2 v2.0.1
+   Compiling capnp v0.24.1
+    Checking percent-encoding v2.3.2
+    Checking linux-raw-sys v0.12.1
+   Compiling rayon-core v1.13.0
+   Compiling libm v0.2.16
+   Compiling wit-parser v0.221.3
+   Compiling capnpc v0.24.1
+    Checking form_urlencoded v1.2.2
+    Checking toml_edit v0.22.27
+    Checking miniz_oxide v0.9.1
+    Checking wasm-encoder v0.245.1
+    Checking anstyle-parse v1.0.0
+    Checking wasmprinter v0.221.3
+    Checking wasm-encoder v0.221.3
+    Checking idna v1.1.0
+    Checking crossbeam-deque v0.8.6
+    Checking rustls-webpki v0.103.15
+    Checking webpki-roots v1.0.9
+   Compiling wasmtime-fiber v29.0.1
+    Checking half v2.7.1
+    Checking dirs-sys-next v0.1.2
+    Checking cbor4ii v1.2.2
+   Compiling thiserror-impl v1.0.69
+   Compiling paste v1.0.15
+    Checking is_terminal_polyfill v1.70.2
+    Checking unicode-width v0.2.2
+   Compiling wasmtime-component-macro v29.0.1
+    Checking anstyle v1.0.14
+    Checking anstyle-query v1.1.5
+    Checking colorchoice v1.0.5
+    Checking subtle v2.6.1
+    Checking rustc-demangle v0.1.27
+    Checking ciborium-io v0.2.2
+    Checking byteorder v1.5.0
+    Checking wasmtime-component-util v29.0.1
+   Compiling wasmtime-cache v29.0.1
+    Checking fxhash v0.2.1
+    Checking wasmtime-environ v29.0.1
+    Checking ciborium-ll v0.2.2
+    Checking anstream v1.0.0
+    Checking wast v245.0.1
+    Checking directories-next v2.0.0
+    Checking webpki-roots v0.26.11
+    Checking url v2.5.8
+    Checking flate2 v1.1.10
+    Checking toml v0.8.23
+   Compiling wasmtime-wit-bindgen v29.0.1
+   Compiling codetracer_trace_format_capnp v0.19.0 (/home/user/codetracer-trace-format/codetracer_trace_format_capnp)
+    Checking itertools v0.12.1
+    Checking cranelift-native v0.116.1
+    Checking cranelift-frontend v0.116.1
+   Compiling wasmtime v29.0.1
+    Checking debugid v0.8.0
+    Checking wasmtime-asm-macros v29.0.1
+   Compiling codetracer_trace_writer_nim v0.1.0 (/home/user/codetracer-trace-format/codetracer_trace_writer_nim)
+   Compiling eyre v0.6.12
+    Checking base64 v0.21.7
+    Checking clap_lex v1.1.0
+    Checking clap_builder v4.6.0
+    Checking wasmtime-cranelift v29.0.1
+    Checking fxprof-processed-profile v0.6.0
+    Checking wat v1.245.1
+    Checking wasmtime-math v29.0.1
+    Checking ureq v2.12.1
+    Checking ittapi v0.4.0
+    Checking rayon v1.11.0
+    Checking ciborium v0.2.2
+    Checking memfd v0.6.5
+    Checking wasmtime-jit-debug v29.0.1
+   Compiling clap_derive v4.6.0
+    Checking addr2line v0.24.2
+    Checking num-integer v0.1.46
+    Checking wasmtime-jit-icache-coherence v29.0.1
+   Compiling async-trait v0.1.89
+   Compiling trait-variant v0.1.2
+    Checking encoding_rs v0.8.35
+    Checking indenter v0.3.4
+    Checking fastrand v2.3.0
+    Checking urlencoding v2.1.3
+    Checking sptr v0.3.2
+    Checking wasmtime-slab v29.0.1
+    Checking codetracer_ctfs v0.1.0 (/home/user/codetracer-trace-format/codetracer_ctfs)
+    Checking tempfile v3.27.0
+    Checking num-bigint v0.4.6
+    Checking clap v4.6.0
+    Checking zeekstd v0.6.2
+    Checking codetracer_trace_format_cbor_zstd v0.19.0 (/home/user/codetracer-trace-format/codetracer_trace_format_cbor_zstd)
+    Checking codetracer_trace_writer v0.19.0 (/home/user/codetracer-trace-format/codetracer_trace_writer)
+    Checking fscommon v0.1.1
+    Checking codetracer_trace_reader v0.19.0 (/home/user/codetracer-trace-format/codetracer_trace_reader)
+    Checking codetracer-circom-recorder v0.1.0 (/home/user/codetracer-circom-recorder)
+    Finished `dev` profile [unoptimized] target(s) in 2m 06s
+bash tests/verify-cli-convention-no-silent-skip.sh
+ok: '--format' absent from top-level --help
+ok: 'CODETRACER_FORMAT' absent from top-level --help
+ok: '--help' present in top-level --help
+ok: '--version' present in top-level --help
+ok: 'ct print' present in top-level --help
+ok: '--format' absent from record --help
+ok: 'CODETRACER_FORMAT' absent from record --help
+ok: '--out-dir' present in record --help
+ok: 'codetracer-circom-recorder' present in --version output
+ok: CODETRACER_CIRCOM_RECORDER_OUT_DIR referenced in src/
+ok: CODETRACER_CIRCOM_RECORDER_DISABLED referenced in src/
+verify-cli-convention-no-silent-skip: all checks passed
+bash tests/verify-package-no-vacuous-pass.sh
+verify-package-no-vacuous-pass: all checks passed
+----------------------------------------------------------------
+END: 2026-12-10T11:40:20Z  STEP: lint (just lint)  EXIT: 0  DURATION: 241s
+TREE CLEAN: 0 modified tracked files
+
+================================================================
+STEP: test (just test)
+CMD : nix develop /root/devshell/profile -c just test
+HEAD: 02c925d30f6846615a14f9f8df8533b5a0779025  TREE: 18d169c06564ba38328f8eef6da56f3770616cd2
+START: 2026-12-10T11:40:20Z
+================================================================
+CodeTracer Circom Recorder dev shell
+cd ../codetracer-trace-format-nim && nimble buildCtPrint
+      Info: Using the 'GITHUB_TOKEN' environment variable for GitHub API Token.
+    Warning Error getting official releases from github
+  Executing task buildCtPrint in /home/user/codetracer-trace-format-nim/codetracer_trace_format.nimble
+Hint: used config file '/nix/store/hpi9hfscyvn2glr6ps8z8ziv9570r3c8-x86_64-unknown-linux-gnu-nim-wrapper-2.2.4/etc/nim/nim.cfg' [Conf]
+Hint: used config file '/nix/store/hpi9hfscyvn2glr6ps8z8ziv9570r3c8-x86_64-unknown-linux-gnu-nim-wrapper-2.2.4/etc/nim/config.nims' [Conf]
+Hint: used config file '/home/user/codetracer-trace-format-nim/nim.cfg' [Conf]
+Hint: used config file '/home/user/codetracer-trace-format-nim/config.nims' [Conf]
+....................................................................................................................................
+/home/user/codetracer-trace-format-nim/src/codetracer_ctfs/live_page.nim(1178, 6) Hint: 'clearUsed' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_ctfs/live_page.nim(65, 13) Warning: imported and not used: 'widestrs' [UnusedImport]
+..............
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1012, 6) Hint: 'appendU16LE' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1016, 6) Hint: 'appendU32LE' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1022, 6) Hint: 'appendVarintStr' is declared but not used [XDeclaredButNotUsed]
+.......
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/record_chunk.nim(25, 27) Warning: imported and not used: 'types' [UnusedImport]
+....
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/cbor.nim(91, 3) Hint: 'CborKey0' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(452, 9) Hint: 'vid' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(453, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(462, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(480, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(481, 9) Hint: 'index' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(482, 9) Hint: 'itemPlace' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(487, 9) Hint: 'id' is declared but not used [XDeclaredButNotUsed]
+..............
+/home/user/codetracer-trace-format-nim/src/codetracer_ctfs/cow_btree.nim(86, 3) Hint: 'HeaderTotal' is declared but not used [XDeclaredButNotUsed]
+.......
+/home/user/codetracer-trace-format-nim/src/codetracer_ct_print.nim(64, 6) Hint: 'dataToJsonValue' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_ct_print.nim(26, 43) Warning: imported and not used: 'base64' [UnusedImport]
+Hint:  [Link]
+Hint: mm: arc; threads: on; opt: speed; options: -d:release
+115755 lines; 2.522s; 274.27MiB peakmem; proj: /home/user/codetracer-trace-format-nim/src/codetracer_ct_print.nim; out: /home/user/codetracer-trace-format-nim/ct-print [SuccessX]
+python3 -m unittest discover -s tests -p test_canonical_hook_ownership.py
+..prek installed at `.git/hooks/pre-commit`
+......................prek installed at `.git/hooks/pre-commit`
+....................
+----------------------------------------------------------------------
+Ran 44 tests in 17.918s
+
+OK
+bash tests/verify-cargo-lock-matches-trace-format.sh
+repro.lock pins codetracer-trace-format = dc4991ad078599fc6187bdf466b10d4da5b43f27
+check 1: against the pinned tree codetracer-trace-format@dc4991ad078599fc6187bdf466b10d4da5b43f27 (git archive)
+ok: Cargo.lock is exactly the lock of codetracer-trace-format@dc4991ad078599fc6187bdf466b10d4da5b43f27 (pinned)
+check 2: against the codetracer-trace-format checkout at /home/user/codetracer-trace-format (HEAD dc4991ad078599fc6187bdf466b10d4da5b43f27)
+ok: Cargo.lock is exactly the lock of the codetracer-trace-format checkout at /home/user/codetracer-trace-format (HEAD dc4991ad078599fc6187bdf466b10d4da5b43f27)
+verify-cargo-lock-matches-trace-format: all checks passed (Cargo.lock is exactly the lock of codetracer-trace-format@dc4991ad078599fc6187bdf466b10d4da5b43f27 and of the checkout on disk)
+cargo test --locked
+   Compiling zerofrom v0.1.8
+   Compiling smallvec v1.15.1
+   Compiling stable_deref_trait v1.2.1
+   Compiling yoke v0.8.3
+   Compiling zstd-sys v2.0.16+zstd.1.5.7
+   Compiling zerovec v0.11.8
+   Compiling writeable v0.6.4
+   Compiling litemap v0.8.3
+   Compiling zerotrie v0.2.5
+   Compiling tinystr v0.8.4
+   Compiling icu_locale_core v2.3.0
+   Compiling potential_utf v0.1.6
+   Compiling utf8_iter v1.0.4
+   Compiling icu_collections v2.3.0
+   Compiling zstd-safe v7.2.4
+   Compiling zeroize v1.9.0
+   Compiling rustls-pki-types v1.15.1
+   Compiling icu_provider v2.3.1
+   Compiling icu_normalizer_data v2.3.0
+   Compiling icu_properties_data v2.3.0
+   Compiling regalloc2 v0.11.2
+   Compiling icu_normalizer v2.3.0
+   Compiling icu_properties v2.3.0
+   Compiling zstd v0.13.3
+   Compiling getrandom v0.2.17
+   Compiling untrusted v0.9.0
+   Compiling ring v0.17.14
+   Compiling cranelift-codegen v0.116.1
+   Compiling idna_adapter v1.2.2
+   Compiling percent-encoding v2.3.2
+   Compiling simd-adler32 v0.3.10
+   Compiling adler2 v2.0.1
+   Compiling miniz_oxide v0.9.1
+   Compiling form_urlencoded v1.2.2
+   Compiling idna v1.1.0
+   Compiling rustls-webpki v0.103.15
+   Compiling webpki-roots v1.0.9
+   Compiling subtle v2.6.1
+   Compiling wasmtime-environ v29.0.1
+   Compiling cranelift-native v0.116.1
+   Compiling cranelift-frontend v0.116.1
+   Compiling rustls v0.23.45
+   Compiling webpki-roots v0.26.11
+   Compiling url v2.5.8
+   Compiling flate2 v1.1.10
+   Compiling codetracer_trace_writer_nim v0.1.0 (/home/user/codetracer-trace-format/codetracer_trace_writer_nim)
+   Compiling wasmtime-cache v29.0.1
+   Compiling wasmtime-cranelift v29.0.1
+   Compiling ureq v2.12.1
+   Compiling urlencoding v2.1.3
+   Compiling codetracer_ctfs v0.1.0 (/home/user/codetracer-trace-format/codetracer_ctfs)
+   Compiling wasmtime v29.0.1
+   Compiling codetracer_trace_format_capnp v0.19.0 (/home/user/codetracer-trace-format/codetracer_trace_format_capnp)
+   Compiling zeekstd v0.6.2
+   Compiling codetracer_trace_format_cbor_zstd v0.19.0 (/home/user/codetracer-trace-format/codetracer_trace_format_cbor_zstd)
+   Compiling codetracer_trace_writer v0.19.0 (/home/user/codetracer-trace-format/codetracer_trace_writer)
+   Compiling fscommon v0.1.1
+   Compiling codetracer_trace_reader v0.19.0 (/home/user/codetracer-trace-format/codetracer_trace_reader)
+   Compiling codetracer-circom-recorder v0.1.0 (/home/user/codetracer-circom-recorder)
+    Finished `test` profile [unoptimized] target(s) in 1m 11s
+     Running unittests src/lib.rs (target/debug/deps/codetracer_circom_recorder-297add9c93f6a3cf)
+
+running 49 tests
+test cpp_witness::tests::test_compiler_source_map_find_missing ... ok
+test cpp_witness::tests::test_compiler_source_map_deserialize ... ok
+test cpp_witness::tests::test_parse_wtns_missing_file ... ok
+test evaluator::tests::evaluate_constants ... ok
+test cpp_witness::tests::test_parse_wtns_invalid_magic ... ok
+test evaluator::tests::evaluate_constraint_violation_message_is_concise ... ok
+test cpp_witness::tests::test_parse_wtns_valid ... ok
+test cpp_witness::tests::test_write_input_json ... ok
+test evaluator::tests::evaluate_for_loop ... ok
+test evaluator::tests::evaluate_for_loop_emits_per_iteration_index_and_var_updates ... ok
+test evaluator::tests::evaluate_if ... ok
+test evaluator::tests::parse_simple_template ... ok
+test signal_hierarchy::tests::test_build_simple_hierarchy ... ok
+test signal_hierarchy::tests::test_build_hierarchy_with_sub_components ... ok
+test evaluator::tests::evaluate_interleaved_component_chain_via_intermediate_signal ... ok
+test signal_hierarchy::tests::test_hierarchy_with_arrays ... ok
+test signal_hierarchy::tests::test_component_path ... ok
+test signal_hierarchy::tests::test_flatten_hierarchy ... ok
+test signal_hierarchy::tests::test_nonexistent_component ... ok
+test signal_hierarchy::tests::test_hierarchy_nested_with_arrays ... ok
+test signal_hierarchy::tests::test_parent_path ... ok
+test signal_hierarchy::tests::test_parse_array_in_sub_component ... ok
+test signal_hierarchy::tests::test_parse_array_signal ... ok
+test signal_hierarchy::tests::test_parse_deep_hierarchy ... ok
+test signal_hierarchy::tests::test_parse_simple_signal ... ok
+test signal_hierarchy::tests::test_parse_single_component ... ok
+test signal_hierarchy::tests::test_parse_sub_component_signal ... ok
+test source_map::tests::test_byte_to_line_simple ... ok
+test source_map::tests::test_empty_source ... ok
+test source_map::tests::test_line_count ... ok
+test tracer::tests::test_bigint_conversions ... ok
+test tracer::tests::test_bigint_to_i64 ... ok
+test tracer::tests::test_build_hierarchy_from_sym_entries ... ok
+test tracer::tests::test_build_hierarchy_with_arrays ... ok
+test tracer::tests::test_fnv_hash_consistency ... ok
+test tracer::tests::test_order_components_by_nesting_three_deep_chain ... ok
+test tracer::tests::test_order_components_by_nesting_two_siblings ... ok
+test tracer::tests::test_parse_component_instances ... ok
+test tracer::tests::test_parse_signal_assignments ... ok
+test tracer::tests::test_parse_signal_declarations ... ok
+test tracer::tests::test_parse_signal_hierarchy_array ... ok
+test tracer::tests::test_parse_signal_hierarchy_deep ... ok
+test tracer::tests::test_parse_signal_hierarchy_simple ... ok
+test tracer::tests::test_parse_signal_hierarchy_sub_component ... ok
+test tracer::tests::test_parse_template_definitions ... ok
+test tracer::tests::test_parse_template_definitions_collects_input_signals ... ok
+test tracer::tests::test_parse_sym_file ... ok
+test tracer::tests::test_parse_sym_file_with_arrays ... ok
+test tracer::tests::test_parse_sym_file_with_sub_components ... ok
+
+test result: ok. 49 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/deps/codetracer_circom_recorder-e41870a3d20ac514)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/test_ctfs_audit.rs (target/debug/deps/test_ctfs_audit-2bdeca7e1993621a)
+
+running 6 tests
+test circom_compile_error_emits_error_special_event ... ok
+test test_help_mentions_ct_print ... ok
+test test_no_format_flag_in_help ... ok
+test ctfs_writer_produces_ct_container ... ok
+test circom_log_directive_emits_evm_event_special_event ... ok
+test call_arg_staging_records_live_component_input_values ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.81s
+
+     Running tests/test_evaluator_semantics.rs (target/debug/deps/test_evaluator_semantics-7144e76527bab2e1)
+
+running 27 tests
+test a_statement_split_over_lines_is_attributed_to_its_first_line ... ok
+test a_boolean_input_is_flagged_at_its_declaration ... ok
+test a_for_loop_without_a_var_init_steps_once_per_iteration_on_its_header ... ok
+test a_component_without_inputs_feeds_a_later_wire ... ok
+test an_index_that_cannot_be_resolved_is_named_with_a_placeholder ... ok
+test an_input_that_is_not_supplied_reads_as_zero ... ok
+test an_array_of_unknown_size_still_records_element_writes ... ok
+test array_reads_use_the_index ... ok
+test arithmetic_logical_and_bitwise_operators_evaluate_like_circom ... ok
+test boolean_constraint_patterns_are_recognised ... ok
+test bus_inputs_expose_their_fields_defaulting_to_zero ... ok
+test boolean_outputs_of_sub_components_stay_boolean_in_the_parent ... ok
+test compound_and_increment_assignments_update_vars ... ok
+test component_arrays_are_instantiated_and_wired_per_element ... ok
+test custom_and_parallel_template_modifiers_are_skipped ... ok
+test events_carry_the_source_line_across_line_and_block_comments ... ok
+test every_declared_output_is_reported_even_when_not_scalar ... ok
+test for_loop_updates_decrement_and_multiply ... ok
+test for_loops_run_past_ten_iterations ... ok
+test input_and_output_signals_are_classified ... ok
+test only_the_taken_branch_wires_a_component ... ok
+test signal_assign_without_constraint_is_parsed_and_evaluated ... ok
+test generic_parameters_bind_positionally_and_default_to_zero ... ok
+test functions_are_called_from_signal_assignments ... ok
+test tagged_signal_declarations_are_parsed ... ok
+test var_declarations_and_assignments_are_not_boolean ... ok
+test wires_and_component_entries_are_reported ... ok
+
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/test_line_count_table.rs (target/debug/deps/test_line_count_table-0503f6f7950aedf2)
+
+running 3 tests
+test a_step_past_a_files_last_line_is_refused_by_the_writer ... ok
+test the_trace_states_the_line_count_of_every_source_file ... ok
+test no_fixture_steps_past_the_end_of_a_file ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.07s
+
+     Running tests/test_signal_hierarchy_paths.rs (target/debug/deps/test_signal_hierarchy_paths-4608863fdaa1d674)
+
+running 10 tests
+test a_single_component_path_has_no_parent ... ok
+test a_component_path_is_empty_for_short_paths ... ok
+test an_empty_path_has_no_leaf_and_no_parent ... ok
+test an_index_is_parsed_only_when_it_is_a_number ... ok
+test an_indexed_path_component_displays_with_brackets ... ok
+test a_bare_root_name_is_not_a_signal ... ok
+test array_signals_are_filtered_by_base_name_and_sorted_by_index ... ok
+test component_queries_accept_paths_with_or_without_the_main_root ... ok
+test flatten_restores_full_names_across_sibling_components ... ok
+test signals_without_the_main_root_hang_off_the_root ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/test_source_map_lines.rs (target/debug/deps/test_source_map_lines-a5c8b097cef99849)
+
+running 2 tests
+test the_source_text_is_kept ... ok
+test every_byte_of_a_line_maps_to_that_line ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/test_tracer.rs (target/debug/deps/test_tracer-770e456e34780adb)
+
+running 58 tests
+test test_bus_type_test_via_ct_print_full ... ok
+test test_circom_all_intermediate_values ... ok
+test test_anonymous_component_test_via_ct_print_full ... ok
+test test_bitwise_var_ops_test_via_ct_print_full ... ok
+test test_circom_cli_record ... ok
+test test_circom_array_circuit ... ok
+test test_circom_function_entry_exit ... ok
+test test_circom_compile_and_run ... ok
+test test_circom_compute_value ... ok
+test test_circom_component_circuit ... ok
+test test_circom_step_events ... ok
+test test_circom_tracer_paths_valid ... ok
+test test_circom_metadata_structure ... ok
+test test_circom_signal_values ... ok
+test test_circomlib_iszero_test_via_ct_print_full ... ok
+test test_circomlib_num2bits_test_via_ct_print_full ... ok
+test test_circomlib_num2bits_test_intermediate_outputs_decode ... ok
+test test_component_array_test_via_ct_print_full ... ok
+test test_circomlib_poseidon_test_via_ct_print_full ... ok
+test test_constraint_assert_test_via_ct_print_full ... ok
+test test_constraint_operators_test_all_assertion_lines_emitted ... ok
+test test_constraint_assert_test_emits_assertion_steps ... ok
+test test_constraint_assert_test_constants_decode ... ok
+test test_control_flow_test_via_ct_print_full ... ok
+test test_constraint_operators_test_via_ct_print_full ... ok
+test test_control_flow_test_for_and_if_steps_emitted ... ok
+test test_env_disabled_skips_recording ... ok
+test test_control_flow_test_constants_decode ... ok
+test test_env_out_dir_used_when_flag_omitted ... ok
+test test_field_arithmetic_test_via_ct_print_full ... ok
+test test_for_loop_unroll_test_nested_iterations_emitted ... ok
+test test_format_flag_rejected_by_clap ... ok
+test test_for_loop_unroll_test_via_ct_print_full ... ok
+test test_custom_template_test_via_ct_print_full ... ok
+test test_nested_template_test_intermediate_outputs_decode ... ok
+test test_function_test_via_ct_print_full ... ok
+test test_multi_line_constraint_test_via_ct_print_full ... ok
+test test_if_else_compile_time_test_via_ct_print_full ... ok
+test test_pragma_version_test_via_ct_print_full ... ok
+test test_nested_template_test_via_ct_print_full ... ok
+test test_parallel_template_test_via_ct_print_full ... ok
+test test_nested_template_test_three_deep_call_sequence ... ok
+test test_public_signals_test_via_ct_print_full ... ok
+test test_signal_array_test_via_ct_print_full ... ok
+test test_signal_hierarchy_from_array_circuit ... ok
+test test_signal_hierarchy_from_component_circuit ... ok
+test test_range_proof_test_via_ct_print_full ... ok
+test test_recorded_trace_via_ct_print_json ... ok
+test test_r1cs_xor_gate_test_via_ct_print_full ... ok
+test test_signal_hierarchy_test_chain_values_decode ... ok
+test test_signal_hierarchy_test_via_ct_print_full ... ok
+test test_signal_kinds_test_via_ct_print_full ... ok
+test test_signal_tags_test_via_ct_print_full ... ok
+test test_template_signal_args_test_generic_arg_drives_loop ... ok
+test test_var_vs_signal_test_via_ct_print_full ... ok
+test test_wire_to_component_test_chain_propagates_end_to_end ... ok
+test test_template_signal_args_test_via_ct_print_full ... ok
+test test_wire_to_component_test_via_ct_print_full ... ok
+
+test result: ok. 58 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.66s
+
+   Doc-tests codetracer_circom_recorder
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+bash tests/verify-cli-convention-no-silent-skip.sh
+ok: '--format' absent from top-level --help
+ok: 'CODETRACER_FORMAT' absent from top-level --help
+ok: '--help' present in top-level --help
+ok: '--version' present in top-level --help
+ok: 'ct print' present in top-level --help
+ok: '--format' absent from record --help
+ok: 'CODETRACER_FORMAT' absent from record --help
+ok: '--out-dir' present in record --help
+ok: 'codetracer-circom-recorder' present in --version output
+ok: CODETRACER_CIRCOM_RECORDER_OUT_DIR referenced in src/
+ok: CODETRACER_CIRCOM_RECORDER_DISABLED referenced in src/
+verify-cli-convention-no-silent-skip: all checks passed
+bash tests/test_cli_verifier_honours_cargo_target_dir.sh
+ok: verifier passes with an out-of-tree CARGO_TARGET_DIR and creates no target/
+ok: verifier checks the fresh build, not a stale target/debug binary
+ok: verifier follows a repo-level build.target-dir and creates no target/
+ok: verifier fails (exit 101) when the recorder does not build
+test_cli_verifier_honours_cargo_target_dir: all checks passed
+----------------------------------------------------------------
+END: 2026-12-10T11:42:40Z  STEP: test (just test)  EXIT: 0  DURATION: 140s
+TREE CLEAN: 0 modified tracked files
+
+================================================================
+STEP: verify-packaging-sources
+CMD : nix develop /root/devshell/profile -c just verify-packaging-sources
+HEAD: 02c925d30f6846615a14f9f8df8533b5a0779025  TREE: 18d169c06564ba38328f8eef6da56f3770616cd2
+START: 2026-12-10T11:42:40Z
+================================================================
+CodeTracer Circom Recorder dev shell
+just verify-package homebrew
+[verify] homebrew codetracer-circom-recorder.rb OK
+just verify-package nix
+[verify] nix default.nix OK
+just verify-package aur
+[verify] aur PKGBUILD OK
+just verify-package scoop
+[verify] scoop codetracer-circom-recorder.json OK
+just verify-package chocolatey
+[verify] chocolatey codetracer-circom-recorder.nuspec OK
+----------------------------------------------------------------
+END: 2026-12-10T11:42:40Z  STEP: verify-packaging-sources  EXIT: 0  DURATION: 0s
+TREE CLEAN: 0 modified tracked files
+
+================================================================
+STEP: test-dev-shell
+CMD : nix develop /root/devshell/profile -c just test-dev-shell
+HEAD: 02c925d30f6846615a14f9f8df8533b5a0779025  TREE: 18d169c06564ba38328f8eef6da56f3770616cd2
+START: 2026-12-10T11:42:40Z
+================================================================
+CodeTracer Circom Recorder dev shell
+bash tests/test_dev_shell_writes_nothing_elsewhere.sh
+PASS: entered from another repository the dev shell writes nothing there; from this one it installs its hooks and keeps the Reprobuild dispatchers in place
+----------------------------------------------------------------
+END: 2026-12-10T11:42:46Z  STEP: test-dev-shell  EXIT: 0  DURATION: 6s
+TREE CLEAN: 0 modified tracked files
+
+================================================================
+STEP: pre-commit hooks (prek run --all-files)
+CMD : nix develop /root/devshell/profile -c prek run --all-files
+HEAD: 02c925d30f6846615a14f9f8df8533b5a0779025  TREE: 18d169c06564ba38328f8eef6da56f3770616cd2
+START: 2026-12-10T11:42:46Z
+================================================================
+CodeTracer Circom Recorder dev shell
+check for added large files..............................................Passed
+legacy added large files (500 KiB).......................................Passed
+check for merge conflicts................................................Passed
+fix end of files.........................................................Passed
+ban added .ct recordings.............................(no files to check)Skipped
+editorconfig-checker.....................................................Failed
+- hook id: editorconfig-checker
+- exit code: 1
+  tests/test_evaluator_semantics.rs:
+  	103-107: Wrong amount of left-padding spaces(want multiple of 4)
+  	123-124: Wrong amount of left-padding spaces(want multiple of 4)
+  	140-171: Wrong amount of left-padding spaces(want multiple of 4)
+  	202-203: Wrong amount of left-padding spaces(want multiple of 4)
+  	224-231: Wrong amount of left-padding spaces(want multiple of 4)
+  	243-246: Wrong amount of left-padding spaces(want multiple of 4)
+  	248-251: Wrong amount of left-padding spaces(want multiple of 4)
+  	253-254: Wrong amount of left-padding spaces(want multiple of 4)
+  	267-269: Wrong amount of left-padding spaces(want multiple of 4)
+  	271-272: Wrong amount of left-padding spaces(want multiple of 4)
+  	282-285: Wrong amount of left-padding spaces(want multiple of 4)
+  	287-288: Wrong amount of left-padding spaces(want multiple of 4)
+  	313-318: Wrong amount of left-padding spaces(want multiple of 4)
+  	341-343: Wrong amount of left-padding spaces(want multiple of 4)
+  	353-355: Wrong amount of left-padding spaces(want multiple of 4)
+  	366-368: Wrong amount of left-padding spaces(want multiple of 4)
+  	380-381: Wrong amount of left-padding spaces(want multiple of 4)
+  	384-385: Wrong amount of left-padding spaces(want multiple of 4)
+  	397-398: Wrong amount of left-padding spaces(want multiple of 4)
+  	411-413: Wrong amount of left-padding spaces(want multiple of 4)
+  	415-416: Wrong amount of left-padding spaces(want multiple of 4)
+  	433-437: Wrong amount of left-padding spaces(want multiple of 4)
+  	447-448: Wrong amount of left-padding spaces(want multiple of 4)
+  	459-460: Wrong amount of left-padding spaces(want multiple of 4)
+  	481-488: Wrong amount of left-padding spaces(want multiple of 4)
+  	490: Wrong amount of left-padding spaces(want multiple of 4)
+  	504-505: Wrong amount of left-padding spaces(want multiple of 4)
+  	517-520: Wrong amount of left-padding spaces(want multiple of 4)
+  	523-528: Wrong amount of left-padding spaces(want multiple of 4)
+  	545-547: Wrong amount of left-padding spaces(want multiple of 4)
+  	556-557: Wrong amount of left-padding spaces(want multiple of 4)
+  	560-564: Wrong amount of left-padding spaces(want multiple of 4)
+  	576-577: Wrong amount of left-padding spaces(want multiple of 4)
+  	580-584: Wrong amount of left-padding spaces(want multiple of 4)
+  	629-632: Wrong amount of left-padding spaces(want multiple of 4)
+  	634: Wrong amount of left-padding spaces(want multiple of 4)
+  	636-637: Wrong amount of left-padding spaces(want multiple of 4)
+  	649-651: Wrong amount of left-padding spaces(want multiple of 4)
+  	654-655: Wrong amount of left-padding spaces(want multiple of 4)
+  	708-709: Wrong amount of left-padding spaces(want multiple of 4)
+  	712-714: Wrong amount of left-padding spaces(want multiple of 4)
+  	737: Wrong amount of left-padding spaces(want multiple of 4)
+  	740-741: Wrong amount of left-padding spaces(want multiple of 4)
+  	744: Wrong amount of left-padding spaces(want multiple of 4)
+  	746: Wrong amount of left-padding spaces(want multiple of 4)
+  	748: Wrong amount of left-padding spaces(want multiple of 4)
+  	751: Wrong amount of left-padding spaces(want multiple of 4)
+  	753: Wrong amount of left-padding spaces(want multiple of 4)
+  	755-756: Wrong amount of left-padding spaces(want multiple of 4)
+  	759-760: Wrong amount of left-padding spaces(want multiple of 4)
+  	762-763: Wrong amount of left-padding spaces(want multiple of 4)
+  	766-777: Wrong amount of left-padding spaces(want multiple of 4)
+  
+  52 errors found
+nixfmt...................................................................Passed
+terraform-format.....................................(no files to check)Skipped
+prettier.................................................................Passed
+owning unfiltered lint...................................................Passed
+----------------------------------------------------------------
+END: 2026-12-10T11:43:54Z  STEP: pre-commit hooks (prek run --all-files)  EXIT: 1  DURATION: 68s
+TREE CLEAN: 0 modified tracked files
+
+================================================================
+STEP: pre-push stage (prek --hook-stage pre-push)
+CMD : nix develop /root/devshell/profile -c prek run --all-files --hook-stage pre-push
+HEAD: 02c925d30f6846615a14f9f8df8533b5a0779025  TREE: 18d169c06564ba38328f8eef6da56f3770616cd2
+START: 2026-12-10T11:43:54Z
+================================================================
+CodeTracer Circom Recorder dev shell
+check for added large files..............................................Passed
+legacy added large files (500 KiB).......................................Passed
+fix end of files.........................................................Passed
+ban added .ct recordings.............................(no files to check)Skipped
+editorconfig-checker.....................................................Failed
+- hook id: editorconfig-checker
+- exit code: 1
+  tests/test_evaluator_semantics.rs:
+  	103-107: Wrong amount of left-padding spaces(want multiple of 4)
+  	123-124: Wrong amount of left-padding spaces(want multiple of 4)
+  	140-171: Wrong amount of left-padding spaces(want multiple of 4)
+  	202-203: Wrong amount of left-padding spaces(want multiple of 4)
+  	224-231: Wrong amount of left-padding spaces(want multiple of 4)
+  	243-246: Wrong amount of left-padding spaces(want multiple of 4)
+  	248-251: Wrong amount of left-padding spaces(want multiple of 4)
+  	253-254: Wrong amount of left-padding spaces(want multiple of 4)
+  	267-269: Wrong amount of left-padding spaces(want multiple of 4)
+  	271-272: Wrong amount of left-padding spaces(want multiple of 4)
+  	282-285: Wrong amount of left-padding spaces(want multiple of 4)
+  	287-288: Wrong amount of left-padding spaces(want multiple of 4)
+  	313-318: Wrong amount of left-padding spaces(want multiple of 4)
+  	341-343: Wrong amount of left-padding spaces(want multiple of 4)
+  	353-355: Wrong amount of left-padding spaces(want multiple of 4)
+  	366-368: Wrong amount of left-padding spaces(want multiple of 4)
+  	380-381: Wrong amount of left-padding spaces(want multiple of 4)
+  	384-385: Wrong amount of left-padding spaces(want multiple of 4)
+  	397-398: Wrong amount of left-padding spaces(want multiple of 4)
+  	411-413: Wrong amount of left-padding spaces(want multiple of 4)
+  	415-416: Wrong amount of left-padding spaces(want multiple of 4)
+  	433-437: Wrong amount of left-padding spaces(want multiple of 4)
+  	447-448: Wrong amount of left-padding spaces(want multiple of 4)
+  	459-460: Wrong amount of left-padding spaces(want multiple of 4)
+  	481-488: Wrong amount of left-padding spaces(want multiple of 4)
+  	490: Wrong amount of left-padding spaces(want multiple of 4)
+  	504-505: Wrong amount of left-padding spaces(want multiple of 4)
+  	517-520: Wrong amount of left-padding spaces(want multiple of 4)
+  	523-528: Wrong amount of left-padding spaces(want multiple of 4)
+  	545-547: Wrong amount of left-padding spaces(want multiple of 4)
+  	556-557: Wrong amount of left-padding spaces(want multiple of 4)
+  	560-564: Wrong amount of left-padding spaces(want multiple of 4)
+  	576-577: Wrong amount of left-padding spaces(want multiple of 4)
+  	580-584: Wrong amount of left-padding spaces(want multiple of 4)
+  	629-632: Wrong amount of left-padding spaces(want multiple of 4)
+  	634: Wrong amount of left-padding spaces(want multiple of 4)
+  	636-637: Wrong amount of left-padding spaces(want multiple of 4)
+  	649-651: Wrong amount of left-padding spaces(want multiple of 4)
+  	654-655: Wrong amount of left-padding spaces(want multiple of 4)
+  	708-709: Wrong amount of left-padding spaces(want multiple of 4)
+  	712-714: Wrong amount of left-padding spaces(want multiple of 4)
+  	737: Wrong amount of left-padding spaces(want multiple of 4)
+  	740-741: Wrong amount of left-padding spaces(want multiple of 4)
+  	744: Wrong amount of left-padding spaces(want multiple of 4)
+  	746: Wrong amount of left-padding spaces(want multiple of 4)
+  	748: Wrong amount of left-padding spaces(want multiple of 4)
+  	751: Wrong amount of left-padding spaces(want multiple of 4)
+  	753: Wrong amount of left-padding spaces(want multiple of 4)
+  	755-756: Wrong amount of left-padding spaces(want multiple of 4)
+  	759-760: Wrong amount of left-padding spaces(want multiple of 4)
+  	762-763: Wrong amount of left-padding spaces(want multiple of 4)
+  	766-777: Wrong amount of left-padding spaces(want multiple of 4)
+  
+  52 errors found
+nixfmt...................................................................Passed
+terraform-format.....................................(no files to check)Skipped
+prettier.................................................................Passed
+owning unfiltered lint...................................................Passed
+----------------------------------------------------------------
+END: 2026-12-10T11:45:00Z  STEP: pre-push stage (prek --hook-stage pre-push)  EXIT: 1  DURATION: 66s
+TREE CLEAN: 0 modified tracked files
+
+================================================================
+STEP: repro build (ci-reprobuild)
+CMD : nix develop /root/devshell/profile -c repro build
+HEAD: 02c925d30f6846615a14f9f8df8533b5a0779025  TREE: 18d169c06564ba38328f8eef6da56f3770616cd2
+START: 2026-12-10T11:45:00Z
+================================================================
+CodeTracer Circom Recorder dev shell
+repro: starting the build in repro-daemon
+repro: preparing build
+repro: loading project interface
+daemon-hosted build failed: could not provision the C compiler that compiles the recipe
+  route: the pinned nixpkgs gcc (nixpkgs#gcc at addf7cf5f383a3101ecfba091b98d0a1263dc9b8), because this host has Nix
+  tool store: /root/.cache/repro/store/tool-store
+  failure: tool-resolution failed: nix evaluation of the selector github:NixOS/nixpkgs/addf7cf5f383a3101ecfba091b98d0a1263dc9b8?narHash=sha256-hM20uyap1a0M9d344I692r+ik4gTMyj60cQWO+hAYP8=#gcc (from /home/user/codetracer-circom-recorder) failed (exit 1): repro internal io monitor: error: cannot find librepro_monitor_shim.so; run just build or set REPRO_MONITOR_SHIM_LIB
+  remedy: Set REPRO_BOOTSTRAP_CC to the absolute path of a working C compiler for this host (under Nix, a wrapped `clang-wrapper-*` or `gcc-wrapper-*` store path, not an unwrapped `clang-*` or `gcc-*` binary), or unset it to use the pinned bootstrap compiler reprobuild provisions into its tool store.
+----------------------------------------------------------------
+END: 2026-12-10T11:45:01Z  STEP: repro build (ci-reprobuild)  EXIT: 1  DURATION: 1s
+TREE CLEAN: 0 modified tracked files
+
+================================================================
+STEP: repro test (ci-reprobuild)
+CMD : nix develop /root/devshell/profile -c repro test
+HEAD: 02c925d30f6846615a14f9f8df8533b5a0779025  TREE: 18d169c06564ba38328f8eef6da56f3770616cd2
+START: 2026-12-10T11:45:01Z
+================================================================
+CodeTracer Circom Recorder dev shell
+repro test: no certificate — the plan's certificate-producing nodes could not be read (could not provision the C compiler that compiles the recipe
+  route: the pinned nixpkgs gcc (nixpkgs#gcc at addf7cf5f383a3101ecfba091b98d0a1263dc9b8), because this host has Nix
+  tool store: /root/.cache/repro/store/tool-store
+  failure: tool-resolution failed: nix evaluation of the selector github:NixOS/nixpkgs/addf7cf5f383a3101ecfba091b98d0a1263dc9b8?narHash=sha256-hM20uyap1a0M9d344I692r+ik4gTMyj60cQWO+hAYP8=#gcc (from /home/user/codetracer-circom-recorder) failed (exit 1): error: changing ownership of path "/nix/store": Invalid argument
+  remedy: Set REPRO_BOOTSTRAP_CC to the absolute path of a working C compiler for this host (under Nix, a wrapped `clang-wrapper-*` or `gcc-wrapper-*` store path, not an unwrapped `clang-*` or `gcc-*` binary), or unset it to use the pinned bootstrap compiler reprobuild provisions into its tool store.)
+repro build: daemon unavailable; falling back to direct mode: timed out waiting for repro-daemon at /tmp/nix-shell.FzhHSv/repro-0/repro-daemon-0.sock
+repro: preparing build
+repro: loading project interface
+repro test: error: could not provision the C compiler that compiles the recipe
+  route: the pinned nixpkgs gcc (nixpkgs#gcc at addf7cf5f383a3101ecfba091b98d0a1263dc9b8), because this host has Nix
+  tool store: /root/.cache/repro/store/tool-store
+  failure: tool-resolution failed: nix evaluation of the selector github:NixOS/nixpkgs/addf7cf5f383a3101ecfba091b98d0a1263dc9b8?narHash=sha256-hM20uyap1a0M9d344I692r+ik4gTMyj60cQWO+hAYP8=#gcc (from /home/user/codetracer-circom-recorder) failed (exit 1): error: changing ownership of path "/nix/store": Invalid argument
+  remedy: Set REPRO_BOOTSTRAP_CC to the absolute path of a working C compiler for this host (under Nix, a wrapped `clang-wrapper-*` or `gcc-wrapper-*` store path, not an unwrapped `clang-*` or `gcc-*` binary), or unset it to use the pinned bootstrap compiler reprobuild provisions into its tool store.
+----------------------------------------------------------------
+END: 2026-12-10T11:46:02Z  STEP: repro test (ci-reprobuild)  EXIT: 1  DURATION: 61s
+TREE CLEAN: 0 modified tracked files
+
+================================================================
+STEP: just build (ci-reprobuild cross-check)
+CMD : nix develop /root/devshell/profile -c just build
+HEAD: 02c925d30f6846615a14f9f8df8533b5a0779025  TREE: 18d169c06564ba38328f8eef6da56f3770616cd2
+START: 2026-12-10T11:46:02Z
+================================================================
+CodeTracer Circom Recorder dev shell
+cargo build --locked
+   Compiling codetracer_trace_writer_nim v0.1.0 (/home/user/codetracer-trace-format/codetracer_trace_writer_nim)
+   Compiling codetracer-circom-recorder v0.1.0 (/home/user/codetracer-circom-recorder)
+    Finished `dev` profile [unoptimized] target(s) in 27.47s
+----------------------------------------------------------------
+END: 2026-12-10T11:46:30Z  STEP: just build (ci-reprobuild cross-check)  EXIT: 0  DURATION: 28s
+TREE CLEAN: 0 modified tracked files
+
+================================================================
+SUMMARY
+prepare-ci (just prepare-ci)       exit=0       28s
+lint (just lint)                   exit=0      241s
+test (just test)                   exit=0      140s
+verify-packaging-sources           exit=0        0s
+test-dev-shell                     exit=0        6s
+pre-commit hooks (prek run --all-files) exit=1       68s
+pre-push stage (prek --hook-stage pre-push) exit=1       66s
+repro build (ci-reprobuild)        exit=1        1s
+repro test (ci-reprobuild)         exit=1       61s
+just build (ci-reprobuild cross-check) exit=0       28s
+final HEAD: 02c925d30f6846615a14f9f8df8533b5a0779025  TREE: 18d169c06564ba38328f8eef6da56f3770616cd2
+git status --porcelain:
+?? tests/__pycache__/
+?? tools/__pycache__/
+end: 2026-12-10T11:46:30Z
+
+================================================================
+SUPPLEMENTARY (not part of the gate verdict; recorded for the lander)
+================================================================
+editorconfig-checker at base agents@5b3ab3acebe753b1895f65096673e554b7cac007 (whole tree): exit 0
+editorconfig-checker on the three files the merged branch adds, at HEAD 02c925d30f6846615a14f9f8df8533b5a0779025: exit 1
+  -> the pre-commit / pre-push prek failure is introduced by the merge: tests/test_evaluator_semantics.rs
+     (multi-line Circom string payloads indented by 2) is not in the .editorconfig `indent_size = unset`
+     list that src/evaluator.rs, tests/test_tracer.rs etc. are in. All other hooks pass.
+
+VERDICT: gate FAILED (pre-commit hook editorconfig-checker, all-files and pre-push stages).
+
+STEPS THIS CONTAINER COULD NOT RUN (named, not skipped silently):
+- ci-reprobuild.yml `repro build` / `repro test`: exit 1 above is environmental. repro could not provision its
+  pinned bootstrap C compiler: it evaluates github:NixOS/nixpkgs/addf7cf5... (GitHub tarball downloads are
+  refused by this container's proxy), its io-monitor shim library is absent from the Nix-built repro package
+  ("cannot find librepro_monitor_shim.so"), and single-user Nix here cannot chown /nix/store.
+  CI runs this lane with setup-dev-env env-flavor=reprobuild on self-hosted runners.
+  Its `just build` cross-check passed above; its `just test` cross-check is the `just test` step above.
+- cross-repo-tests.yml (wdio Circom DAP/GUI tests against codetracer + codetracer-vscode-extension):
+  not run; needs a full codetracer build and a GUI/VS Code harness on the self-hosted NixOS runner.
+- ci.yml / ci-reprobuild.yml non-Linux-x64 matrix legs (linux-arm64, macOS, Windows): no such hosts here.
+
+ENVIRONMENT ADAPTATIONS (no change to the tested tree):
+- Flake github: inputs overridden to git+https at the exact locked revisions, --no-write-lock-file;
+  flake.lock unchanged.
+- The fixed-output source of circom v2.1.5 (github archive, refused by the proxy) was supplied by a git clone
+  of iden3/circom tag v2.1.5 added with nix-store --add-fixed; it produced the exact expected store path
+  /nix/store/ysjdqsinivyrskvsacyv4hgwxkyprb3p-source (hash-verified by Nix).
+- repro 0.2.38 built from reprobuild@988974bf740dde6612312a72fcc62b3e6a97b764 (the setup-reprobuild pin), with
+  its nix/codetracer-pin.nix fetchers switched from type=github to type=git at the same rev (narHash checked)
+  in a scratch clone, because the proxy refuses GitHub tarballs.
+- Siblings at the repro.lock pins: ../codetracer-trace-format@dc4991ad, ../codetracer-trace-format-nim@df5d2d02.
