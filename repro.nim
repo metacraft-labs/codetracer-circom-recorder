@@ -75,6 +75,17 @@ import repro_project_dsl
 import tools/source_inputs
 import repro_dsl_stdlib/foreign_env
 import repro_dsl_stdlib/packages/sh
+# The definitions of tools `uses:` names that the imports above do not define.
+# Nix-mode tool provisioning (REPRO_TOOL_PROVISIONING=nix, which CI selects on
+# NixOS runners) realizes a tool only from a definition in scope when the
+# recipe compiles. Without `tar` it refuses before any test runs, with
+# "carries no realization of any kind"; path mode never reads the definition,
+# so only a nix-mode run shows the gap. `just` resolves without its import
+# today, but not through anything this recipe imports, so it is imported
+# explicitly too. tests/verify-recipe-tools-resolve-under-nix-provisioning.sh
+# checks every `uses:` tool.
+import repro_dsl_stdlib/packages/tar
+import repro_dsl_stdlib/packages/just
 import "../codetracer-trace-format-nim/build_writer_artifacts"
 
 when not defined(windows):

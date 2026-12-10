@@ -19,7 +19,7 @@ build-release:
 build-decoder:
   cd ../codetracer-trace-format-nim && nimble buildCtPrint
 
-test: build-decoder test-hook-ownership test-portable
+test: build-decoder test-hook-ownership verify-recipe-tool-provisioning test-portable
 
 # `test` minus its POSIX-only part, for hosts without POSIX tooling (the
 # Windows lanes of the reprobuild CI workflow run this; Linux and macOS run
@@ -29,6 +29,8 @@ test: build-decoder test-hook-ownership test-portable
 #   `prek` hook manager, which has no Windows package in the build
 #   environment, assert POSIX file modes (0o755) on the installed hooks, and
 #   execute the hooks through `/bin/sh`.
+# - `verify-recipe-tool-provisioning`: it plans the recipe under nix-mode tool
+#   provisioning, and Windows has no Nix.
 #
 # Everything else `test` runs is here, in the same order.
 #
@@ -44,6 +46,12 @@ test-portable: build-decoder
 # POSIX-only: see `test-portable` above.
 test-hook-ownership:
   python3 -m unittest discover -s tests -p test_canonical_hook_ownership.py
+
+# Every tool repro.nim names in `uses:` resolves under nix-mode tool
+# provisioning (what CI selects on NixOS runners), not only under the recipe's
+# default path mode. Needs `repro` and Nix. POSIX-only: see `test-portable`.
+verify-recipe-tool-provisioning:
+  bash tests/verify-recipe-tools-resolve-under-nix-provisioning.sh
 
 # The CLI-convention verifier must run the binary Cargo built wherever the
 # target directory is (CARGO_TARGET_DIR or build.target-dir), never a
