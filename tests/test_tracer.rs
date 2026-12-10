@@ -4922,6 +4922,244 @@ fn test_bus_type_test_via_ct_print_full() {
     );
 }
 
+// --- r1cs_xor_gate_test.circom -------------------------------------------
+
+/// One recorded call frame: the template name, its call-entry args
+/// as `(name, i64)` pairs, and the `(line, vars)` of every step
+/// emitted while it was the innermost open frame.
+struct RecordedFrame {
+    function: String,
+    args: Vec<(String, i64)>,
+    steps: Vec<(i64, Vec<(String, i64)>)>,
+}
+
+/// Decode an `Int` ValueRecord's payload, failing loudly on any other
+/// variant (extend the caller rather than weakening the check).
+fn int_payload(name: &str, value: &serde_json::Value) -> i64 {
+    assert_eq!(
+        value["kind"].as_str(),
+        Some("Int"),
+        "`{name}` should decode as Int, got {value}"
+    );
+    value["i"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("Int.i must be i64 for `{name}`; got {value}"))
+}
+
+/// Split the event stream into call frames, in call-entry order, by
+/// replaying call_entry / call_exit as pushes and pops on a stack.
+/// Each step is attributed to the frame open on top of the stack.
+fn recorded_frames(doc: &serde_json::Value) -> Vec<RecordedFrame> {
+    let mut frames: Vec<RecordedFrame> = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    for ev in doc["events"].as_array().expect("events array") {
+        match ev["kind"].as_str() {
+            Some("call_entry") => {
+                let args = ev["args"]
+                    .as_array()
+                    .expect("call_entry.args")
+                    .iter()
+                    .map(|a| {
+                        let name = a["varname"].as_str().expect("arg varname").to_string();
+                        let i = int_payload(&name, &a["value"]);
+                        (name, i)
+                    })
+                    .collect();
+                frames.push(RecordedFrame {
+                    function: ev["function"]
+                        .as_str()
+                        .expect("call_entry.function")
+                        .to_string(),
+                    args,
+                    steps: Vec::new(),
+                });
+                stack.push(frames.len() - 1);
+            }
+            Some("call_exit") => {
+                let top = stack.pop().expect("call_exit without an open frame");
+                assert_eq!(
+                    ev["function"].as_str(),
+                    Some(frames[top].function.as_str()),
+                    "call_exit must close the innermost open frame"
+                );
+            }
+            Some("step") => {
+                let top = *stack.last().expect("step outside any frame");
+                let vars = ev["vars"]
+                    .as_array()
+                    .map(|vs| {
+                        vs.iter()
+                            .map(|v| {
+                                let name = v["varname"].as_str().expect("varname").to_string();
+                                let i = int_payload(&name, &v["value"]);
+                                (name, i)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                frames[top]
+                    .steps
+                    .push((ev["line"].as_i64().expect("step.line i64"), vars));
+            }
+            _ => {}
+        }
+    }
+    assert!(stack.is_empty(), "every call_entry must be closed");
+    frames
+}
+
+/// Records `r1cs_xor_gate_test.circom`: the canonical R1CS XOR gate
+/// `c <== a + b - 2*a*b`, with explicit bit constraints on `a`, `b`
+/// and `c`, instantiated once per row of the two-input truth table
+/// (`x00`, `x01`, `x10`, `x11`, wired from literals).
+///
+/// Pins, for each of the four XOR frames, that all four constraint
+/// lines of the gate body (lines 26-29: the three `===` bit
+/// constraints and the `<==` gate equation) surface as steps in
+/// source order, that the frame's call-entry args carry the row's
+/// `a` / `b`, and that `c` follows the truth table; and that the
+/// driver's outputs read back the same table.
+#[test]
+fn test_r1cs_xor_gate_test_via_ct_print_full() {
+    let Some((doc, source_path)) = record_and_dump_full(
+        "test_r1cs_xor_gate_test_via_ct_print_full",
+        "r1cs_xor_gate_test.circom",
+    ) else {
+        return;
+    };
+
+    assert_metadata_program_ends_with(&doc, &source_path);
+
+    // ----- Function table — definition order in the source file -------
+    let functions: Vec<&str> = doc["functions"]
+        .as_array()
+        .expect("functions array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(functions, vec!["<toplevel>", "XOR", "XorTruthTable"]);
+
+    // ----- counts -----------------------------------------------------
+    // 50 steps: toplevel 2 (lines 1, 58) + driver 20 (4 output decls,
+    // 4 component decls, 8 input wires, 4 output reads) + 4 XOR frames
+    // x 7 (3 signal decls + 4 constraint lines).
+    let counts = &doc["counts"];
+    assert_eq!(counts["steps"].as_u64(), Some(50), "steps; counts={counts}");
+    assert_eq!(counts["calls"].as_u64(), Some(6), "calls; counts={counts}");
+    assert_eq!(
+        counts["io_events"].as_u64(),
+        Some(0),
+        "io_events; counts={counts}"
+    );
+    assert_eq!(
+        counts["values"].as_u64(),
+        Some(50),
+        "values; counts={counts}"
+    );
+    let events = doc["events"].as_array().expect("events array");
+    assert_eq!(events.len(), 62, "50 steps + 6 call_entry + 6 call_exit");
+    assert_step_indices_monotonic(&doc);
+
+    // ----- Call sequence: the driver, then one XOR per truth-table row
+    let mut want_calls = vec!["<toplevel>".to_string(), "XorTruthTable".to_string()];
+    want_calls.extend(std::iter::repeat_n("XOR".to_string(), 4));
+    assert_eq!(observed_call_sequence(&doc), want_calls);
+    let mut want_exits: Vec<String> = std::iter::repeat_n("XOR".to_string(), 4).collect();
+    want_exits.extend(["XorTruthTable".to_string(), "<toplevel>".to_string()]);
+    assert_eq!(observed_exit_sequence(&doc), want_exits);
+
+    let frames = recorded_frames(&doc);
+    let frame_lines =
+        |f: &RecordedFrame| -> Vec<i64> { f.steps.iter().map(|(line, _)| *line).collect() };
+    assert_eq!(frames.len(), 6);
+    assert_eq!(frame_lines(&frames[0]), vec![1, 58], "<toplevel> steps");
+
+    // ----- Per-instance XOR frames: inputs, constraint steps, c ---------
+    // (a, b, c) rows in instantiation order: x00, x01, x10, x11.
+    let truth_table: [(i64, i64, i64); 4] = [(0, 0, 0), (0, 1, 1), (1, 0, 1), (1, 1, 0)];
+    let xor_frames: Vec<&RecordedFrame> = frames.iter().filter(|f| f.function == "XOR").collect();
+    assert_eq!(xor_frames.len(), 4, "one XOR frame per truth-table row");
+
+    // Gate body: the signal declarations (22-24), then the four
+    // constraint lines:
+    //   26: a * (1 - a) === 0;
+    //   27: b * (1 - b) === 0;
+    //   28: c <== a + b - 2*a*b;
+    //   29: c * (1 - c) === 0;
+    for (frame, &(a, b, c)) in xor_frames.iter().zip(truth_table.iter()) {
+        let row = format!("row (a={a}, b={b})");
+        assert_eq!(
+            frame.args,
+            vec![("a".to_string(), a), ("b".to_string(), b)],
+            "{row}: call-entry args"
+        );
+        // Every constraint line surfaces as exactly one step, in
+        // source order, inside the instance's own frame.  The `===`
+        // lines carry no variables; the `<==` gate line carries `c`.
+        // The step on the first input declaration (22) also carries
+        // the two input values staged from the driver's wire sites,
+        // the same shape as every other sub-component frame.
+        assert_eq!(
+            frame.steps,
+            vec![
+                (
+                    22,
+                    vec![
+                        ("a".to_string(), a),
+                        ("b".to_string(), b),
+                        ("a".to_string(), a)
+                    ]
+                ),
+                (23, vec![("b".to_string(), b)]),
+                (24, vec![]),
+                (26, vec![]),
+                (27, vec![]),
+                (28, vec![("c".to_string(), c)]),
+                (29, vec![]),
+            ],
+            "{row}: XOR frame steps; `c` must be {c}"
+        );
+    }
+
+    // ----- Driver frame: declarations, wires, outputs -------------------
+    // The four component declarations (38-41) interleave with the XOR
+    // frames; the input wires (43-50) and output reads (52-55) follow
+    // once every instance has run, and read back the truth table.
+    let driver = &frames[1];
+    assert_eq!(driver.function, "XorTruthTable");
+    assert_eq!(
+        frame_lines(driver),
+        vec![33, 34, 35, 36, 38, 39, 40, 41, 43, 44, 45, 46, 47, 48, 49, 50, 52, 53, 54, 55],
+        "XorTruthTable steps"
+    );
+    let driver_vars: Vec<(String, i64)> = driver
+        .steps
+        .iter()
+        .flat_map(|(_, vars)| vars.iter().cloned())
+        .collect();
+    let want_driver_vars: Vec<(String, i64)> = [
+        ("x00.a", 0),
+        ("x00.b", 0),
+        ("x01.a", 0),
+        ("x01.b", 1),
+        ("x10.a", 1),
+        ("x10.b", 0),
+        ("x11.a", 1),
+        ("x11.b", 1),
+        ("c00", 0),
+        ("c01", 1),
+        ("c10", 1),
+        ("c11", 0),
+    ]
+    .iter()
+    .map(|(n, v)| (n.to_string(), *v))
+    .collect();
+    assert_eq!(
+        driver_vars, want_driver_vars,
+        "driver wires and outputs must follow the XOR truth table"
+    );
+}
+
 // ===========================================================================
 // CLI env-var contract
 // ===========================================================================
