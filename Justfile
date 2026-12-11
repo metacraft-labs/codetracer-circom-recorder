@@ -329,13 +329,20 @@ verify-chocolatey:
 # The channels whose packaging is source only, so they verify without a build.
 verify-packaging-sources: verify-homebrew verify-nix verify-aur verify-scoop verify-chocolatey
 
-# Entering the dev shell from another git repository must write nothing there.
-# Runs `nix develop`, so it is not part of the in-shell test recipes; the
-# `dev-shell-and-packaging` job in ci.yml runs it on every push and pull request.
+# Entering the dev shell from another git repository must write nothing there;
+# entered from copies of this one, without and with a Repro engine, it must
+# install the git hooks once and then write nothing. Needs the engine
+# (REPROBUILD_REPRO, else `repro` on PATH) and fails without one, unless
+# DEV_SHELL_TEST_ALLOW_NO_ENGINE=1. Runs `nix develop`, so it is not part of
+# the in-shell test recipes; the `dev-shell-and-packaging` job in ci.yml runs
+# it on every push and pull request.
 test-dev-shell:
     bash tests/test_dev_shell_writes_nothing_elsewhere.sh
 
-# Owning native SDK and matching managed-hook protocol are required.
+# prek's own pre-commit and pre-push hooks under the Reprobuild dispatchers of
+# the engine REPRO. Owning native SDK and matching managed-hook protocol are
+# required. Entering the dev shell does the same when they are not installed
+# already (tools/install-canonical-hooks.py --dev-shell).
 install-hooks REPRO:
   python3 tools/install-canonical-hooks.py --repro "{{REPRO}}" --bootstrap-managed
   python3 tools/install-canonical-hooks.py --repro "{{REPRO}}"

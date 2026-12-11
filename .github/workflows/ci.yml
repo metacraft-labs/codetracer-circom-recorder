@@ -37,8 +37,11 @@ jobs:
   # Three checks the shared recorder CI does not run, on one Nix leg:
   #
   # - `just test-dev-shell` enters this repository's dev shell (`nix develop`)
-  #   from a scratch git repository and asserts nothing is written there. It
-  #   needs Nix itself, so it is not part of the in-shell `test` recipe.
+  #   from a scratch git repository and asserts nothing is written there, and
+  #   from scratch copies of this repository, without and with the repro
+  #   engine, and asserts what it does to their git hooks. It needs Nix
+  #   itself, so it is not part of the in-shell `test` recipe, and it runs
+  #   after the repro CLI is installed: its engine arm fails without one.
   # - `just verify-recipe-tool-provisioning` plans repro.nim's `test`
   #   collection under nix-mode tool provisioning (what NixOS runners select)
   #   and fails when a `uses:` tool has no definition in scope. It needs
@@ -74,9 +77,6 @@ jobs:
           attic-cache: ${{ vars.ATTIC_CACHE }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
 
-      - name: Dev shell writes nothing into other repositories
-        run: dev-exec just test-dev-shell
-
       # The nix flavor of setup-dev-env installs no `repro`; install it as the
       # shared recorder CI does for `install-repro`. It prepends the CLI to
       # PATH for later steps, and `dev-exec` keeps that PATH.
@@ -89,6 +89,13 @@ jobs:
           attic-token: ${{ secrets.ATTIC_TOKEN }}
           attic-cache: ${{ vars.ATTIC_CACHE }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
+
+      # The engine is named explicitly. The test's opt-out for running without
+      # one, DEV_SHELL_TEST_ALLOW_NO_ENGINE, is never set here.
+      - name: Dev shell git hooks, without and with the repro engine
+        run: |
+          repro="$(command -v repro)"
+          REPROBUILD_REPRO="$repro" dev-exec just test-dev-shell
 
       - name: Recipe tools resolve under nix-mode provisioning
         run: dev-exec just verify-recipe-tool-provisioning

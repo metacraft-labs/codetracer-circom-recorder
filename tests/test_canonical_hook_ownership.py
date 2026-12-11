@@ -14,12 +14,19 @@ is not possible here. It is not a mock: every command still runs the real Git,
 and the wrapper sets the variable itself, so the installer's isolation of
 GIT_TEMPLATE_DIR cannot strip it, just as it cannot strip a compiled-in path.
 
+DevShellEntry runs the installer's --dev-shell mode, which every dev-shell
+entry runs, on the same fixtures. Its cases without a Repro engine put
+STAND_IN_DISPATCHER where the engine's dispatcher would be: a fixed body that
+starts with the dispatcher header the installer recognises and is never run.
+Its engine cases need a real engine and fail without one.
+
 PortableConfigNativePython checks the committed config's interpreter request:
 its source shape, and real Prek installing a hook environment under it in a
 private repository, with and without a native Python on PATH.
 """
 from __future__ import annotations
 import importlib.util
+import fcntl
 import hashlib
 import os
 import re
@@ -87,7 +94,13 @@ def top_level_block_mapping(text: str, key: str) -> dict[str, str] | None:
     return entries
 
 
-class CommonHooksOwnership(unittest.TestCase):
+class OwnedRepositoryFixture:
+    """A primary and a registered linked worktree with the owning declarations.
+
+    Mixed into each TestCase that needs the fixture, so a new case class reuses
+    it without re-running the cases of another.
+    """
+
     def setUp(self) -> None:
         # This suite also runs inside a real Git hook. Inherited repository,
         # index and command-configuration variables belong to that outer Git
@@ -178,6 +191,8 @@ class CommonHooksOwnership(unittest.TestCase):
         self.assertIn(expected, result.stdout + result.stderr)
         self.assertEqual(self.inventory(), before, "refused installation changed owned filesystem bytes/types/modes")
 
+
+class CommonHooksOwnership(OwnedRepositoryFixture, unittest.TestCase):
     def test_missing_managed_bootstrap_refuses_before_writes(self) -> None:
         self.assert_installer_refuses("must be established by ownership-checked caller bootstrap")
 
@@ -515,6 +530,45 @@ class CommonHooksOwnership(unittest.TestCase):
                 INSTALLER.native_install_environment(env, self.git, self.primary, self.primary / ".git/hooks")
             self.assertEqual(self.inventory(), original)
 
+    def test_relative_hooks_path_is_located_from_a_linked_worktree(self) -> None:
+        # Regression: with the relative core.hooksPath `.git/hooks` that
+        # git-hooks.nix's installer once set, `git rev-parse
+        # --path-format=absolute --git-path hooks` fails in a linked worktree
+        # ("Not a directory"), so the installer's repair of that very setting
+        # was never reached there.
+        self.command("config", "--local", "core.hooksPath", ".git/hooks")
+        failed = subprocess.run([self.git, "rev-parse", "--path-format=absolute", "--git-path", "hooks"],
+                                cwd=self.linked, capture_output=True, text=True)
+        self.assertNotEqual(failed.returncode, 0, "control: Git resolves the relative path in a linked worktree")
+        original = self.inventory()
+        location = INSTALLER.owned_hooks_location(self.git, self.linked)
+        self.assertEqual(location.hooks, self.primary.resolve(strict=True) / ".git/hooks")
+        self.assertTrue(location.relative_hooks_path)
+        self.assertTrue(location.repair_registered_relative_path)
+        primary = INSTALLER.owned_hooks_location(self.git, self.primary)
+        self.assertEqual((primary.relative_hooks_path, primary.repair_registered_relative_path), (True, False))
+        self.assertEqual(self.inventory(), original)
+
+    def test_relative_hooks_path_is_repaired_by_bootstrap_from_a_linked_worktree(self) -> None:
+        repro = os.environ.get("REPROBUILD_REPRO") or shutil.which("repro")
+        if not repro:
+            self.fail("missing declared matching engine")
+        self.command("config", "--local", "core.hooksPath", ".git/hooks")
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        result = subprocess.run(
+            [os.sys.executable, str(self.linked / "tools/install-canonical-hooks.py"),
+                "--bootstrap-managed", "--repro", repro],
+            cwd=self.linked, env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        hooks = self.primary.resolve(strict=True) / ".git/hooks"
+        self.assertEqual(self.command("config", "--local", "--get", "core.hooksPath"), str(hooks))
+        effective = subprocess.run(
+            [self.git, "rev-parse", "--path-format=absolute", "--git-path", "hooks"],
+            cwd=self.linked, capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(effective, str(hooks))
+        self.assertTrue((hooks / "pre-push").is_file())
+
 class SymlinkedTemporaryRootOwnership(CommonHooksOwnership):
     """Rerun every ownership case with the fixtures reached through a symlink.
 
@@ -536,6 +590,551 @@ class SymlinkedTemporaryRootOwnership(CommonHooksOwnership):
         # Control: the fixtures really are named through a symlinked ancestor.
         self.assertTrue(alias.is_symlink())
         self.assertNotEqual(alias.resolve(strict=True), alias)
+        return alias
+
+
+# A dispatcher for the cases that run without a Repro engine. The dev-shell
+# entry recognises one by INSTALLER.DISPATCHER_HEADER; the engine cases use the
+# engine's own.
+STAND_IN_DISPATCHER = INSTALLER.DISPATCHER_HEADER + b"# stand-in dispatcher, never run\nexit 0\n"
+SHIM_EXECUTABLE = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-pre-commit-4.3.0/bin/pre-commit"
+# A network-free config: a local system hook, so installation builds nothing.
+SMOKE_CONFIG = "repos:\n- repo: local\n  hooks:\n  - id: smoke\n    name: smoke\n    entry: /bin/sh -c 'touch canonical-smoke-ran'\n    language: system\n    always_run: true\n    pass_filenames: false\n"
+INSTALLED_LINE = "Canonical pinned commit and push hooks installed with preserved managed dispatchers"
+
+
+def old_shim(executable: str, hooks: str, hook_type: str = "pre-commit") -> bytes:
+    """The shim scripts/install-git-hooks.sh wrote, by its own statements.
+
+    Its lines 76-82 at commit 80b8376, run by bash, as that script ran them:
+    the body is bash's `printf %q` output, not a Python rendering of it.
+    """
+    script = (
+        "marker='# git-hooks: generated by scripts/install-git-hooks.sh'\n"
+        "printf '%s\\n' '#!/usr/bin/env bash' \"$marker\"\n"
+        "printf 'exec %q hook-impl --config %q --hook-type %q --hook-dir %q -- \"$@\"\\n' "
+        "\"$1\" .pre-commit-config.yaml \"$3\" \"$2\"\n"
+    )
+    return subprocess.run(
+        ["bash", "-c", script, "old-shim", executable, hooks, hook_type],
+        capture_output=True, check=True).stdout
+
+
+class DevShellEntry(OwnedRepositoryFixture, unittest.TestCase):
+    """`install-canonical-hooks.py --dev-shell`, which every dev-shell entry runs.
+
+    It must write nothing when nothing needs changing, never act alongside
+    another installation, and change only exactly known files, keeping each
+    one it removes as a backup with the same bytes and mode. The cases without
+    an engine use STAND_IN_DISPATCHER; the engine cases need a real Repro
+    engine (REPROBUILD_REPRO, else `repro` on PATH) and fail without one.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.hooks = self.primary / ".git/hooks"
+        # As the earlier script computed it: Git's absolute, symlink-resolved
+        # path, which is also how the installer names the hooks it reports on.
+        self.git_hooks = self.command("rev-parse", "--path-format=absolute", "--git-path", "hooks")
+        self.named = Path(self.git_hooks)
+        self.lock = self.primary / ".git" / INSTALLER.INSTALL_LOCK
+
+    def engine(self) -> str:
+        repro = os.environ.get("REPROBUILD_REPRO") or shutil.which("repro")
+        if not repro:
+            self.fail("missing declared matching engine")
+        return repro
+
+    def enter(
+        self, repro: str | None = None, env: dict[str, str] | None = None, worktree: Path | None = None,
+    ) -> subprocess.CompletedProcess:
+        worktree = worktree or self.primary
+        environment = {
+            key: value for key, value in os.environ.items() if key not in ("CI", "REPROBUILD_REPRO")}
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        environment.update(env or {})
+        return subprocess.run(
+            [os.sys.executable, str(worktree / "tools/install-canonical-hooks.py"), "--dev-shell"]
+            + (["--repro", repro] if repro else []),
+            cwd=worktree, env=environment, capture_output=True, text=True)
+
+    def plant(self, name: str, body: bytes, mode: int = 0o755) -> Path:
+        path = self.hooks / name
+        path.write_bytes(body)
+        path.chmod(mode)
+        return path
+
+    def assert_file(self, path: Path, body: bytes, mode: int) -> None:
+        self.assertFalse(path.is_symlink(), path)
+        self.assertTrue(path.is_file(), path)
+        self.assertEqual((path.read_bytes(), stat.S_IMODE(path.stat().st_mode)), (body, mode), path)
+
+    def backup_of(self, prefix: str, body: bytes, mode: int) -> Path:
+        return self.hooks / f"{prefix}{mode:04o}-{hashlib.sha256(body).hexdigest()}"
+
+    def snapshot(self) -> dict[str, tuple]:
+        """Every entry of both worktrees, Git metadata included, with inode and mtime."""
+        state = {}
+        for top in (self.primary, self.linked):
+            for path in sorted(top.rglob("*")):
+                metadata = path.lstat()
+                if stat.S_ISLNK(metadata.st_mode):
+                    content = os.readlink(path)
+                elif stat.S_ISREG(metadata.st_mode):
+                    content = hashlib.sha256(path.read_bytes()).hexdigest()
+                else:
+                    content = ""
+                state[str(path)] = (stat.S_IFMT(metadata.st_mode), stat.S_IMODE(metadata.st_mode),
+                                    metadata.st_ino, metadata.st_mtime_ns, content)
+        return state
+
+    def lines(self, result: subprocess.CompletedProcess) -> list[str]:
+        self.assertNotIn("Traceback", result.stdout + result.stderr)
+        return (result.stdout + result.stderr).splitlines()
+
+    def assert_installed(self, repro: str) -> None:
+        bodies = INSTALLER.selected_managed_bodies(Path(repro), self.git)
+        prek = INSTALLER.selected_tool("prek")
+        for kind in ("pre-commit", "pre-push"):
+            bodies[kind + ".repro-local"] = INSTALLER.canonical_body(prek, kind)
+        for name, body in bodies.items():
+            self.assert_file(self.hooks / name, body, 0o755)
+        names = {path.name for path in self.hooks.iterdir() if path.name.startswith(("pre-commit", "pre-push"))}
+        self.assertEqual(names - {"pre-commit.sample", "pre-push.sample"}, set(bodies))
+
+    # --- the pre-commit shim earlier dev shells installed ---------------------
+
+    def test_old_shim_body_is_the_one_bash_printf_writes(self) -> None:
+        # Control for the fixture: bash's %q puts a backslash before a space.
+        self.assertEqual(
+            old_shim(SHIM_EXECUTABLE, "/home/a developer/repo/.git/hooks"),
+            b"#!/usr/bin/env bash\n# git-hooks: generated by scripts/install-git-hooks.sh\n"
+            b"exec " + SHIM_EXECUTABLE.encode() + b" hook-impl --config .pre-commit-config.yaml"
+            b" --hook-type pre-commit --hook-dir /home/a\\ developer/repo/.git/hooks -- \"$@\"\n")
+
+    def test_old_shim_is_moved_to_a_backup_with_its_bytes_and_mode(self) -> None:
+        shim = old_shim(SHIM_EXECUTABLE, self.git_hooks)
+        for name, mode, dispatcher in (
+            ("pre-commit", 0o755, False), ("pre-commit", 0o775, False), ("pre-commit.repro-local", 0o755, True),
+        ):
+            with self.subTest(name=name, mode=oct(mode)):
+                if dispatcher:
+                    self.plant("pre-commit", STAND_IN_DISPATCHER)
+                self.plant(name, shim, mode)
+                backup = self.backup_of(INSTALLER.OLD_SHIM_BACKUP, shim, mode)
+                before = self.inventory()
+                result = self.enter()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                output = self.lines(result)
+                self.assertIn(
+                    f"git-hooks: moved {self.named / name}, the pre-commit shim earlier dev shells "
+                    f"installed, which would fail every commit, to {backup.name}.", output)
+                self.assertIn("no Repro engine", output[-1])
+                self.assertFalse(os.path.lexists(self.hooks / name))
+                self.assert_file(backup, shim, mode)
+                expected = dict(before)
+                moved = expected.pop(str((self.hooks / name).relative_to(self.primary)))
+                expected[str(backup.relative_to(self.primary))] = moved
+                expected.setdefault(str(self.lock.relative_to(self.primary)),
+                                    ("file", 0o644, hashlib.sha256(b"").hexdigest()))
+                self.assertEqual(self.inventory(), expected)
+                if dispatcher:
+                    # The dispatcher in the slot is not the shim and stays.
+                    self.assert_file(self.hooks / "pre-commit", STAND_IN_DISPATCHER, 0o755)
+                    (self.hooks / "pre-commit").unlink()
+                backup.unlink()
+
+    def test_identical_backup_present_removes_the_shim(self) -> None:
+        shim = old_shim(SHIM_EXECUTABLE, self.git_hooks)
+        backup = self.backup_of(INSTALLER.OLD_SHIM_BACKUP, shim, 0o755)
+        backup.write_bytes(shim)
+        backup.chmod(0o755)
+        self.plant("pre-commit", shim)
+        result = self.enter()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"{backup.name} already holds it.", result.stdout)
+        self.assertFalse(os.path.lexists(self.hooks / "pre-commit"))
+        self.assert_file(backup, shim, 0o755)
+
+    def test_backup_name_held_by_a_different_file_changes_nothing(self) -> None:
+        shim = old_shim(SHIM_EXECUTABLE, self.git_hooks)
+        backup = self.backup_of(INSTALLER.OLD_SHIM_BACKUP, shim, 0o755)
+        backup.write_bytes(b"#!/bin/sh\n# something else under that name\n")
+        backup.chmod(0o755)
+        self.plant("pre-commit", shim)
+        self.lock.touch()
+        before = self.inventory()
+        result = self.enter()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        output = self.lines(result)
+        self.assertEqual(len(output), 1, output)
+        self.assertIn("already holds a different file", output[0])
+        self.assertEqual(self.inventory(), before)
+
+    def test_shim_lookalikes_are_left_byte_and_mode_identical(self) -> None:
+        shim = old_shim(SHIM_EXECUTABLE, self.git_hooks)
+        first, marker, command, _ = shim.split(b"\n")
+        target = self.base / "shim-elsewhere"
+        target.write_bytes(shim)
+        target.chmod(0o755)
+        cases = {
+            "no marker": b"\n".join((first, b"# my own hook", command, b"")),
+            "marker plus a line": shim + b"echo one more line\n",
+            "marker inside a line": b"\n".join((first, b"# copied: " + marker, command, b"")),
+            "no final newline": shim[:-1],
+            "mode 0644": shim,
+            "mode 0700": shim,
+            "another hook directory": old_shim(SHIM_EXECUTABLE, str(self.base / "other-hooks")),
+            "relative executable": old_shim("pre-commit", self.git_hooks),
+            "not bin/pre-commit": old_shim("/nix/store/x-pre-commit-4.3.0/bin/prek", self.git_hooks),
+            "pre-push hook type": old_shim(SHIM_EXECUTABLE, self.git_hooks, "pre-push"),
+            "control-character quoting": old_shim(SHIM_EXECUTABLE, self.git_hooks + "\t"),
+            "symlink to the shim": None,
+        }
+        for case, body in cases.items():
+            for name in OLD_SHIM_NAMES:
+                with self.subTest(case=case, name=name):
+                    path = self.hooks / name
+                    if body is None:
+                        path.symlink_to(target)
+                    else:
+                        self.plant(name, body, {"mode 0644": 0o644, "mode 0700": 0o700}.get(case, 0o755))
+                    before = self.inventory()
+                    result = self.enter()
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertNotIn("shim", result.stdout)
+                    after = self.inventory()
+                    after.pop(str(self.lock.relative_to(self.primary)), None)
+                    self.assertEqual(after, before)
+                    self.assert_file(target, shim, 0o755)
+                    path.unlink()
+
+    def test_redirected_or_shared_hooks_are_left_alone(self) -> None:
+        external = self.base / "shared-hooks"
+        external.mkdir()
+        external_shim = old_shim(SHIM_EXECUTABLE, str(external.resolve()))
+        (external / "pre-commit").write_bytes(external_shim)
+        (external / "pre-commit").chmod(0o755)
+        tracked = self.primary / ".githooks"
+        tracked.mkdir()
+        tracked_shim = old_shim(SHIM_EXECUTABLE, str(tracked.resolve()))
+        (tracked / "pre-commit").write_bytes(tracked_shim)
+        (tracked / "pre-commit").chmod(0o755)
+        own_shim = old_shim(SHIM_EXECUTABLE, self.git_hooks)
+        self.plant("pre-commit", own_shim)
+        global_config = self.base / "global-gitconfig"
+        subprocess.run(
+            [self.git, "config", "--file", str(global_config), "core.hooksPath", str(external)], check=True)
+        for case in (
+            "global core.hooksPath", "local core.hooksPath outside", "tracked in-repo core.hooksPath",
+            "symlinked hooks directory",
+        ):
+            with self.subTest(case=case):
+                env = None
+                if case == "global core.hooksPath":
+                    env = {"GIT_CONFIG_GLOBAL": str(global_config)}
+                elif case == "local core.hooksPath outside":
+                    self.command("config", "--local", "core.hooksPath", str(external))
+                elif case == "tracked in-repo core.hooksPath":
+                    self.command("config", "--local", "core.hooksPath", ".githooks")
+                else:
+                    self.hooks.rename(self.base / "hooks-aside")
+                    self.hooks.symlink_to(external, target_is_directory=True)
+                before = self.inventory()
+                result = self.enter(env=env)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                output = self.lines(result)
+                self.assertEqual(len(output), 1, output)
+                self.assertTrue(output[0].startswith("git-hooks: left the git hooks as they were: "), output)
+                self.assertEqual(self.inventory(), before)
+                self.assert_file(external / "pre-commit", external_shim, 0o755)
+                self.assert_file(tracked / "pre-commit", tracked_shim, 0o755)
+                if case == "symlinked hooks directory":
+                    self.hooks.unlink()
+                    (self.base / "hooks-aside").rename(self.hooks)
+                elif case != "global core.hooksPath":
+                    self.command("config", "--local", "--unset", "core.hooksPath")
+                self.assert_file(self.hooks / "pre-commit", own_shim, 0o755)
+        self.assertEqual(sorted(path.name for path in external.iterdir()), ["pre-commit"])
+
+    def test_inherited_redirection_or_ci_changes_nothing(self) -> None:
+        self.plant("pre-commit", old_shim(SHIM_EXECUTABLE, self.git_hooks))
+        before = self.inventory()
+        for env, named in (
+            ({"CI": "true"}, "CI is set"),
+            ({"GIT_DIR": str(self.primary / ".git")}, "GIT_DIR is set"),
+            ({"GIT_WORK_TREE": str(self.primary)}, "GIT_WORK_TREE is set"),
+            ({"GIT_COMMON_DIR": str(self.primary / ".git")}, "GIT_COMMON_DIR is set"),
+            ({"GIT_CONFIG_PARAMETERS": "'core.hookspath'='/elsewhere'"}, "GIT_CONFIG_PARAMETERS is set"),
+            # How a CI job's credential arrives (setup-nix).
+            (
+                {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraheader", "GIT_CONFIG_VALUE_0": "x"},
+                "GIT_CONFIG_COUNT, GIT_CONFIG_KEY_0, GIT_CONFIG_VALUE_0 are set",
+            ),
+        ):
+            with self.subTest(env=sorted(env)):
+                result = self.enter(env=env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                output = self.lines(result)
+                self.assertEqual(len(output), 1, output)
+                self.assertTrue(output[0].startswith("git-hooks: " + named + ", so the dev shell leaves"), output)
+                self.assertEqual(self.inventory(), before)
+        # Control: the same entry without them retires the shim.
+        self.assertEqual(self.enter(env={"CI": "false"}).returncode, 0)
+        self.assertFalse(os.path.lexists(self.hooks / "pre-commit"))
+
+    # --- serialisation and repeated entries -----------------------------------
+
+    def test_entry_while_another_holds_the_lock_changes_nothing(self) -> None:
+        shim = old_shim(SHIM_EXECUTABLE, self.git_hooks)
+        self.plant("pre-commit", shim)
+        descriptor = os.open(self.lock, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            before = self.snapshot()
+            result = self.enter()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            output = self.lines(result)
+            self.assertEqual(output, [
+                "git-hooks: another process is installing this repository's git hooks, "
+                "so this shell left them to it."])
+            self.assertEqual(self.snapshot(), before)
+        finally:
+            os.close(descriptor)
+        result = self.enter()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(os.path.lexists(self.hooks / "pre-commit"))
+
+    def test_second_entry_without_engine_writes_nothing(self) -> None:
+        self.plant("pre-commit", old_shim(SHIM_EXECUTABLE, self.git_hooks))
+        self.assertEqual(self.enter().returncode, 0)
+        before = self.snapshot()
+        result = self.enter()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(self.lines(result)), 1)
+        self.assertIn("no Repro engine", result.stdout)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_relative_hooks_path_is_repaired_before_the_shim_is_retired(self) -> None:
+        self.command("config", "--local", "core.hooksPath", ".git/hooks")
+        self.plant("pre-commit", old_shim(SHIM_EXECUTABLE, self.git_hooks))
+        result = self.enter(worktree=self.linked)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        output = self.lines(result)
+        self.assertTrue(output[0].startswith("git-hooks: set core.hooksPath to "), output)
+        self.assertTrue(output[1].startswith("git-hooks: moved "), output)
+        self.assertEqual(self.command("config", "--local", "--get", "core.hooksPath"), self.git_hooks)
+        effective = subprocess.run(
+            [self.git, "rev-parse", "--path-format=absolute", "--git-path", "hooks"],
+            cwd=self.linked, capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(effective, self.git_hooks)
+        self.assertFalse(os.path.lexists(self.hooks / "pre-commit"))
+
+    # --- dispatchers moved aside to <hook>.legacy -----------------------------
+
+    def test_dispatchers_prek_install_moved_aside_are_put_back(self) -> None:
+        prek = INSTALLER.selected_tool("prek")
+        for existing_local in (False, True):
+            with self.subTest(existing_local=existing_local):
+                for kind in ("pre-commit", "pre-push"):
+                    self.plant(kind, STAND_IN_DISPATCHER)
+                    if existing_local:
+                        self.plant(kind + ".repro-local", INSTALLER.canonical_body(prek, kind))
+                # The real displacement: prek moves each hook it finds aside.
+                subprocess.run(
+                    [prek, "install", "--hook-type", "pre-commit", "--hook-type", "pre-push"],
+                    cwd=self.primary, check=True, capture_output=True)
+                for kind in ("pre-commit", "pre-push"):
+                    self.assert_file(self.hooks / (kind + ".legacy"), STAND_IN_DISPATCHER, 0o755)
+                    self.assert_file(self.hooks / kind, INSTALLER.native_generated_body(prek, kind), 0o755)
+                result = self.enter()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                output = self.lines(result)
+                for kind in ("pre-commit", "pre-push"):
+                    native = INSTALLER.native_generated_body(prek, kind)
+                    self.assertTrue(any(line.startswith(
+                        f"git-hooks: put the Reprobuild dispatcher {self.named / (kind + '.legacy')} back in "
+                        f"{self.named / kind}, chaining {self.named / (kind + '.repro-local')}") for line in output),
+                        output)
+                    self.assert_file(self.hooks / kind, STAND_IN_DISPATCHER, 0o755)
+                    self.assertFalse(os.path.lexists(self.hooks / (kind + ".legacy")))
+                    if existing_local:
+                        self.assert_file(
+                            self.hooks / (kind + ".repro-local"), INSTALLER.canonical_body(prek, kind), 0o755)
+                        backup = self.backup_of(f"retired-{kind}-displacing-hook-", native, 0o755)
+                        self.assert_file(backup, native, 0o755)
+                        backup.unlink()
+                    else:
+                        self.assert_file(self.hooks / (kind + ".repro-local"), native, 0o755)
+                    for suffix in ("", ".repro-local"):
+                        (self.hooks / (kind + suffix)).unlink()
+
+    def test_dispatcher_copy_in_legacy_is_moved_to_a_backup(self) -> None:
+        self.plant("pre-push", STAND_IN_DISPATCHER)
+        self.plant("pre-push.legacy", STAND_IN_DISPATCHER)
+        result = self.enter()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        backup = self.backup_of("retired-pre-push.legacy-", STAND_IN_DISPATCHER, 0o755)
+        self.assertIn(
+            f"git-hooks: moved {self.named / 'pre-push.legacy'}, a dispatcher "
+            f"{self.named / 'pre-push'} already holds, to {backup.name}.", self.lines(result))
+        self.assert_file(backup, STAND_IN_DISPATCHER, 0o755)
+        self.assert_file(self.hooks / "pre-push", STAND_IN_DISPATCHER, 0o755)
+        self.assertFalse(os.path.lexists(self.hooks / "pre-push.legacy"))
+
+    def test_strays_are_named_with_a_remedy_that_works(self) -> None:
+        own = b"#!/bin/sh\necho a hook of my own\n"
+        # (entry planted, slot planted behind it, the entry the remedy moves out)
+        for name, slot, remedy in (
+            ("pre-push.legacy", None, "pre-push.legacy"),
+            ("pre-commit.orig", None, "pre-commit.orig"),
+            # A dispatcher in .legacy behind a slot nothing here installs.
+            ("pre-commit.legacy", own, "pre-commit"),
+        ):
+            with self.subTest(name=name):
+                self.plant(name, own if slot is None else STAND_IN_DISPATCHER)
+                if slot is not None:
+                    self.plant("pre-commit", slot)
+                self.lock.touch()
+                before = self.inventory()
+                result = self.enter()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                output = self.lines(result)
+                named = [line for line in output if line.startswith(f"git-hooks: {self.named / name} ")]
+                self.assertEqual(len(named), 1, output)
+                moved = "it" if remedy == name else str(self.named / remedy)
+                self.assertIn(f"move {moved} out of {self.named}", named[0])
+                self.assertEqual(self.inventory(), before)
+                # The remedy as given: move it out of the hooks directory, and
+                # put a displaced dispatcher back in its slot.
+                (self.hooks / remedy).rename(self.base / ("kept-" + remedy))
+                if slot is not None:
+                    (self.hooks / name).rename(self.hooks / remedy)
+                result = self.enter()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual([line for line in self.lines(result) if line.startswith("git-hooks: /")], [])
+                if slot is not None:
+                    (self.hooks / remedy).unlink()
+
+    # --- with a Repro engine ---------------------------------------------------
+
+    def use_smoke_config(self) -> None:
+        for worktree in (self.primary, self.linked):
+            (worktree / ".pre-commit-config.yaml").write_text(SMOKE_CONFIG)
+
+    def test_entry_installs_once_and_a_second_entry_writes_nothing(self) -> None:
+        repro = self.engine()
+        self.use_smoke_config()
+        result = self.enter(repro)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(INSTALLED_LINE, result.stdout)
+        self.assertNotIn("failed", result.stdout + result.stderr)
+        self.assert_installed(repro)
+        before = self.snapshot()
+        result = self.enter(repro)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assertEqual(self.snapshot(), before)
+        # The installed hook runs the committed rules.
+        self.command("add", ".pre-commit-config.yaml")
+        hook = subprocess.run([str(self.hooks / "pre-commit")], cwd=self.primary, capture_output=True, text=True)
+        self.assertEqual(hook.returncode, 0, hook.stdout + hook.stderr)
+        self.assertTrue((self.primary / "canonical-smoke-ran").is_file())
+
+    def test_simultaneous_entries_install_once_and_leave_dispatchers_in_place(self) -> None:
+        repro = self.engine()
+        self.use_smoke_config()
+
+        def together() -> list[subprocess.CompletedProcess]:
+            environment = {key: value for key, value in os.environ.items() if key != "CI"}
+            environment["PYTHONDONTWRITEBYTECODE"] = "1"
+            argv = [os.sys.executable, str(self.primary / "tools/install-canonical-hooks.py"), "--dev-shell",
+                    "--repro", repro]
+            entries = [subprocess.Popen(argv, cwd=self.primary, env=environment, text=True,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT) for _ in range(2)]
+            return [subprocess.CompletedProcess(argv, entry.wait(), entry.stdout.read(), "") for entry in entries]
+
+        for attempt in range(3):
+            with self.subTest(attempt=attempt):
+                for path in self.hooks.iterdir():
+                    if path.name.startswith(("pre-commit", "pre-push")) and not path.name.endswith(".sample"):
+                        path.unlink()
+                results = together()
+                for result in results:
+                    self.assertEqual(result.returncode, 0, result.stdout)
+                    self.assertNotIn("failed", result.stdout)
+                    self.assertNotIn("Traceback", result.stdout)
+                self.assertEqual(
+                    sum(result.stdout.count(INSTALLED_LINE) for result in results), 1,
+                    [result.stdout for result in results])
+                self.assert_installed(repro)
+        before = self.snapshot()
+        for result in together():
+            self.assertEqual((result.returncode, result.stdout), (0, ""))
+        self.assertEqual(self.snapshot(), before)
+        for kind in ("pre-commit", "pre-push"):
+            self.assertTrue((self.hooks / kind).read_bytes().startswith(INSTALLER.DISPATCHER_HEADER))
+            self.assertFalse(os.path.lexists(self.hooks / (kind + ".legacy")))
+
+    def test_entry_retires_the_shim_then_installs(self) -> None:
+        repro = self.engine()
+        self.use_smoke_config()
+        shim = old_shim(SHIM_EXECUTABLE, self.git_hooks)
+        for name in OLD_SHIM_NAMES:
+            with self.subTest(name=name):
+                if name == "pre-commit.repro-local":
+                    # The shim under the engine's own dispatchers.
+                    subprocess.run(
+                        [repro, "hooks", "ensure", "--vcs", str(self.primary)], check=True, capture_output=True)
+                self.plant(name, shim)
+                result = self.enter(repro)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("the pre-commit shim earlier dev shells installed", result.stdout)
+                self.assertIn(INSTALLED_LINE, result.stdout)
+                backup = self.backup_of(INSTALLER.OLD_SHIM_BACKUP, shim, 0o755)
+                self.assert_file(backup, shim, 0o755)
+                backup.unlink()
+                self.assert_installed(repro)
+                for path in self.hooks.iterdir():
+                    if path.name.startswith(("pre-commit", "pre-push")) and not path.name.endswith(".sample"):
+                        path.unlink()
+
+    def test_plain_installation_waits_for_the_lock(self) -> None:
+        repro = self.engine()
+        environment = os.environ.copy()
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        descriptor = os.open(self.lock, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            before = self.inventory()
+            waiting = subprocess.Popen(
+                [os.sys.executable, str(self.primary / "tools/install-canonical-hooks.py"),
+                    "--bootstrap-managed", "--repro", repro],
+                cwd=self.primary, env=environment, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                waiting.wait(timeout=3)
+            self.assertEqual(self.inventory(), before)
+        finally:
+            os.close(descriptor)
+        self.assertEqual(waiting.wait(timeout=300), 0, waiting.stdout.read())
+        self.assertTrue((self.hooks / "pre-push").read_bytes().startswith(INSTALLER.DISPATCHER_HEADER))
+
+
+OLD_SHIM_NAMES = INSTALLER.OLD_SHIM_SLOTS
+
+
+class DevShellEntryUnderSymlinkedSpacedRoot(DevShellEntry):
+    """Rerun every dev-shell case with a space in the path, through a symlink.
+
+    The shim's hook directory is then quoted by `printf %q`, and the paths the
+    caller and Git name differ as they do under macOS's /var.
+    """
+
+    def fixture_base(self, temporary: Path) -> Path:
+        real = temporary / "real root"
+        real.mkdir()
+        alias = temporary / "symlinked root"
+        alias.symlink_to(real, target_is_directory=True)
+        self.assertTrue(alias.is_symlink())
         return alias
 
 

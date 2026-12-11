@@ -42,13 +42,15 @@
 # python_spec='system'"). tests/test_canonical_hook_ownership.py checks the
 # request and prek's refusal.
 #
-# Install:  automatic on dev-shell entry (`nix develop`, direnv), with the
-#           installer `just install-hooks /path/to/repro` runs
-#           (tools/install-canonical-hooks.py): prek's own pre-commit and
-#           pre-push hooks, chained as `.git/hooks/<hook>.repro-local` under
-#           the Reprobuild dispatchers. It needs a Repro engine
-#           (REPROBUILD_REPRO, else `repro` on PATH); without one the shell
-#           installs nothing and says so.
+# Install:  automatic on dev-shell entry (`nix develop`, direnv), through
+#           `tools/install-canonical-hooks.py --dev-shell`: when they are not
+#           installed already, and under a lock, it installs prek's own
+#           pre-commit and pre-push hooks, chained as
+#           `.git/hooks/<hook>.repro-local` under the Reprobuild dispatchers,
+#           as `just install-hooks /path/to/repro` does. It needs a Repro
+#           engine (REPROBUILD_REPRO, else `repro` on PATH). Without one, under
+#           CI, or with GIT_DIR, GIT_WORK_TREE or Git command-line
+#           configuration inherited, the shell installs nothing and says so.
 # Run:      prek run --all-files
 #
 # ON NixOS, `uv` MUST BE ON PATH BEFORE PREK INSTALLS OR RUNS THE HOOKS. prek
