@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Regression test: `just verify-package` must never report a check it did not
-# run as passed, and CI must reach every `verify-*` recipe and `test-dev-shell`.
+# run as passed, and CI must reach every `verify-*` recipe and `test-dev-shell`,
+# the latter with the repro engine installed and named.
 #
 # Before this test existed, `verify-package` skipped a missing tool with exit 0
 # unless CT_VERIFY_STRICT=1 was set, and then still printed `homebrew ... OK` /
@@ -148,6 +149,24 @@ for recipe in test-dev-shell verify-packaging-sources; do
   grep -Eq "^[[:space:]]+run: dev-exec just ${recipe}\$" "${WF}/ci.yml" ||
     fail "ci.yml does not run \`just ${recipe}\`"
 done
+# The dev-shell test's engine arm fails without a repro engine, so its step
+# comes after the step that installs the repro CLI and names the engine in
+# REPROBUILD_REPRO, and no line of ci.yml sets the test's opt-out,
+# DEV_SHELL_TEST_ALLOW_NO_ENGINE. (`|| true` as below.)
+install_line="$(grep -n 'name: Install the repro CLI$' "${WF}/ci.yml" | head -n1 | cut -d: -f1 || true)"
+dev_shell_line="$(grep -nE '^[[:space:]]+run: dev-exec just test-dev-shell$' "${WF}/ci.yml" | head -n1 | cut -d: -f1 || true)"
+[ -n "${install_line}" ] || fail "ci.yml has no \`Install the repro CLI\` step to order against"
+[ "${install_line}" -lt "${dev_shell_line}" ] ||
+  fail "ci.yml runs \`just test-dev-shell\` before it installs the repro CLI"
+dev_shell_step="$(awk -v n="${dev_shell_line}" '
+  /^      - / { if (NR > n) exit; step = "" }
+  { step = step $0 "\n" }
+  END { printf "%s", step }' "${WF}/ci.yml")"
+printf '%s' "${dev_shell_step}" | grep -Eq '^[[:space:]]+REPROBUILD_REPRO: [^[:space:]]' ||
+  fail "ci.yml does not name the repro engine in REPROBUILD_REPRO for \`just test-dev-shell\`"
+if grep -Eq '^[^#]*DEV_SHELL_TEST_ALLOW_NO_ENGINE' "${WF}/ci.yml"; then
+  fail "ci.yml sets DEV_SHELL_TEST_ALLOW_NO_ENGINE, so the dev-shell test skips its engine arm"
+fi
 for ch in deb rpm; do
   # `|| true`: under `set -o pipefail` a grep that finds nothing would end the
   # script here with exit 1 and no message; the checks below name the failure.

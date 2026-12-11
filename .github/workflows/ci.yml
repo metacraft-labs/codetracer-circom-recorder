@@ -90,12 +90,22 @@ jobs:
           attic-cache: ${{ vars.ATTIC_CACHE }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
 
-      # The engine is named explicitly. The test's opt-out for running without
-      # one, DEV_SHELL_TEST_ALLOW_NO_ENGINE, is never set here.
-      - name: Dev shell git hooks, without and with the repro engine
+      # The dev-shell test takes its engine from REPROBUILD_REPRO: name the CLI
+      # the step above put on PATH. `command -v` fails this step when there is
+      # none. (The action's `repro-bin-dir` output is empty when it builds repro
+      # from source, so it cannot name the engine.)
+      - name: Locate the repro engine
+        id: repro_engine
         run: |
           repro="$(command -v repro)"
-          REPROBUILD_REPRO="$repro" dev-exec just test-dev-shell
+          echo "path=$repro" >>"$GITHUB_OUTPUT"
+
+      # The test's opt-out for running without an engine,
+      # DEV_SHELL_TEST_ALLOW_NO_ENGINE, is never set here.
+      - name: Dev shell git hooks, without and with the repro engine
+        env:
+          REPROBUILD_REPRO: ${{ steps.repro_engine.outputs.path }}
+        run: dev-exec just test-dev-shell
 
       - name: Recipe tools resolve under nix-mode provisioning
         run: dev-exec just verify-recipe-tool-provisioning
