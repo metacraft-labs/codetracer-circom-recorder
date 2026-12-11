@@ -127,7 +127,9 @@ def selected_managed_bodies(repro: Path, git: str) -> dict[str, bytes]:
     """Ask the selected engine for its bodies without writing owning hooks.
 
     Isolate Git configuration so a global hooksPath or inherited Git metadata
-    cannot redirect the private generation into somebody else's hooks.
+    cannot redirect the private generation into somebody else's hooks. The
+    bodies the engine writes into the owning repository can differ from these
+    in one line; see REFUSAL_RECORD_DIR_ASSIGNMENT.
     """
     env = isolated_git_environment()
     env["REPROBUILD_REPRO"] = str(repro)
@@ -195,6 +197,78 @@ LEGACY_MANAGED_BODIES = {
     "pre-push.repro-managed": "642c37aca860a03ee6e7c2d0f941bf6fbdd1202c9f356c4fe68bf3ad3bfe6da6",
 }
 
+# Each managed body Repro writes (`<hook>.repro-managed`) names, on one line of
+# its own at column zero, the directory where the hook files a record when it
+# refuses to run:
+#
+#   REPRO_REFUSAL_RECORD_DIR=<one shell word>
+#
+# Repro bakes the value in when it writes the body, for the repository it
+# writes into: '' outside an initialized Reprobuild workspace, otherwise
+# <workspace>/.repro/build/reports/managed-hook-refusals/<64 hex digits>, the
+# digits naming the repository's root. A repository that commits repro.lock,
+# as this one does, is such a workspace by itself when no workspace encloses
+# it. So the bodies Repro writes here name a directory of this repository's,
+# while the scratch repository selected_managed_bodies generates in names ''
+# (or a directory of its own), and Repro has no command that prints the body
+# it would write into a given repository without writing it. Managed bodies are
+# therefore compared modulo that one line (managed_body_matches): the two may
+# name different directories, each '' or one of that shape, spelled as Repro
+# spells a shell word, and every other byte must match. The other value a body
+# bakes in, the Repro that wrote it, is the same in both when the selected
+# engine wrote both; a body another Repro build wrote is still refused.
+REFUSAL_RECORD_DIR_ASSIGNMENT = b"REPRO_REFUSAL_RECORD_DIR="
+# The characters Repro leaves bare in a shell word. It single-quotes any other
+# value, spelling each ' inside as '"'"', and writes '' for the empty value.
+_REPRO_BARE_WORD = re.compile(rb"[%+./_:=@0-9A-Za-z-]+")
+_REFUSAL_RECORD_DIR = re.compile(rb"/(?:[^\n]*/)?\.repro/build/reports/managed-hook-refusals/[0-9a-f]{64}")
+
+def repro_shell_word(value: bytes) -> bytes:
+    """value as one shell word, spelled the way Repro writes it into a hook."""
+    if _REPRO_BARE_WORD.fullmatch(value):
+        return value
+    return b"'" + value.replace(b"'", b"'\"'\"'") + b"'"
+
+def refusal_record_dir_value(line: bytes) -> bytes | None:
+    """The directory a REPRO_REFUSAL_RECORD_DIR line names, b"" for none.
+
+    None when line is anything else: another line, another spelling of the
+    word than Repro's, or a value that is neither empty nor an absolute
+    `.../.repro/build/reports/managed-hook-refusals/<64 hex digits>`.
+    """
+    if not line.startswith(REFUSAL_RECORD_DIR_ASSIGNMENT):
+        return None
+    word = line[len(REFUSAL_RECORD_DIR_ASSIGNMENT):]
+    value = word
+    if len(word) >= 2 and word[:1] == word[-1:] == b"'":
+        value = word[1:-1].replace(b"'\"'\"'", b"'")
+    if repro_shell_word(value) != word or (value and _REFUSAL_RECORD_DIR.fullmatch(value) is None):
+        return None
+    return value
+
+def managed_body_matches(body: bytes, expected: bytes) -> bool:
+    """Whether body is expected, but for the directory its refusal line names.
+
+    expected is a body selected_managed_bodies generated. body matches when it
+    is byte-identical, or when the two differ in exactly one line, expected's
+    only REPRO_REFUSAL_RECORD_DIR line, and both spellings of that line are
+    ones Repro writes (refusal_record_dir_value).
+    """
+    if body == expected:
+        return True
+    lines, wanted = body.split(b"\n"), expected.split(b"\n")
+    if len(lines) != len(wanted) or sum(line.startswith(REFUSAL_RECORD_DIR_ASSIGNMENT) for line in wanted) != 1:
+        return False
+    differing = [(line, other) for line, other in zip(lines, wanted) if line != other]
+    return (len(differing) == 1
+            and refusal_record_dir_value(differing[0][0]) is not None
+            and refusal_record_dir_value(differing[0][1]) is not None)
+
+def qualified_managed_body(name: str, body: bytes, managed_bodies: dict[str, bytes]) -> bool:
+    """Whether install_hooks accepts body, already in the managed slot name."""
+    return (managed_body_matches(body, managed_bodies[name])
+            or hashlib.sha256(body).hexdigest() == LEGACY_MANAGED_BODIES.get(name))
+
 # Exact immutable native Git sample templates: former host and both owning
 # Git2.51.2 package outputs, independently qualified full bodies/generated0755.
 # Git does not dispatch the .sample filename, even with its native0755 mode.
@@ -260,10 +334,11 @@ def git_template_sample_mode(mode: int) -> bool:
 
 
 def pre_push_inventory(
-    hooks: Path, prek: str, managed_hashes: dict[str, str], git_sample: bytes | None,
+    hooks: Path, prek: str, managed_bodies: dict[str, bytes], git_sample: bytes | None,
 ) -> dict[str, tuple[bytes, int]]:
     """Snapshot every pre-push* entry in hooks, refusing anything unqualified.
 
+    managed_bodies are the selected engine's (selected_managed_bodies).
     git_sample is the selected Git's own pre-push.sample body
     (selected_git_pre_push_sample), or None when it installs none.
     """
@@ -273,11 +348,8 @@ def pre_push_inventory(
     for path in hooks.iterdir():
         if not path.name.startswith("pre-push"):
             continue
-        expected = managed_hashes.get(path.name)
-        if path.name == "pre-push.repro-local":
-            expected = LEGACY_PUSH_LOCAL_SHA256
         sample = path.name == "pre-push.sample"
-        if expected is None and not sample:
+        if not sample and path.name not in managed_bodies and path.name != "pre-push.repro-local":
             raise RuntimeError(f"unknown pre-push hook entry: {path.name}")
         metadata = path.lstat()
         if not stat.S_ISREG(metadata.st_mode):
@@ -292,10 +364,11 @@ def pre_push_inventory(
                 (git_sample is not None and body == git_sample)
                 or digest in KNOWN_GIT_PRE_PUSH_SAMPLE_BODIES
             )
+        elif path.name == "pre-push.repro-local":
+            qualified_body = digest == LEGACY_PUSH_LOCAL_SHA256 or body in (
+                native_generated_body(prek, "pre-push"), canonical_body(prek, "pre-push"))
         else:
-            qualified_body = digest in (expected, LEGACY_MANAGED_BODIES.get(path.name))
-        if path.name == "pre-push.repro-local":
-            qualified_body = qualified_body or body in (native_generated_body(prek, "pre-push"), canonical_body(prek, "pre-push"))
+            qualified_body = qualified_managed_body(path.name, body, managed_bodies)
         qualified_mode = git_template_sample_mode(mode) if sample else mode == 0o755
         if not qualified_mode or not qualified_body:
             detail = ""
@@ -304,6 +377,20 @@ def pre_push_inventory(
             raise RuntimeError(f"modified pre-push hook body or mode: {path.name}{detail}")
         inventory[path.name] = (body, mode)
     return inventory
+
+def managed_entry_matches(found: tuple[bytes, int] | None, expected: bytes) -> bool:
+    """Whether a (body, mode) entry is expected, a managed body, as Repro writes it here."""
+    return found is not None and found[1] == 0o755 and managed_body_matches(found[0], expected)
+
+def same_pre_push_inventory(
+    found: dict[str, tuple[bytes, int]], expected: dict[str, tuple[bytes, int]], managed_bodies: dict[str, bytes],
+) -> bool:
+    """found == expected, but each managed body compared by managed_body_matches."""
+    return found.keys() == expected.keys() and all(
+        found[name][1] == expected[name][1] and (
+            managed_body_matches(found[name][0], expected[name][0]) if name in managed_bodies
+            else found[name][0] == expected[name][0])
+        for name in expected)
 
 OWNING_DECLARATIONS = (
     ".pre-commit-config.yaml", ".editorconfig", "flake.nix", "flake.lock",
@@ -477,12 +564,10 @@ def install_hooks(repro_argument: str, bootstrap_managed: bool, lock_held: bool 
     if run([prek, "--version"], root) != "prek 0.2.17":
         raise RuntimeError("unqualified native Prek version")
     managed_bodies = selected_managed_bodies(repro, git)
-    managed_hashes = {name: hashlib.sha256(body).hexdigest()
-                            for name, body in managed_bodies.items()}
     location = owned_hooks_location(git, root)
     common, hooks = location.common, location.hooks
     repair_registered_relative_path = location.repair_registered_relative_path
-    for name, expected_hash in managed_hashes.items():
+    for name in managed_bodies:
         path = hooks / name
         if path.is_symlink():
             raise RuntimeError(f"unowned managed hook symlink: {name}")
@@ -492,10 +577,10 @@ def install_hooks(repro_argument: str, bootstrap_managed: bool, lock_held: bool 
             body = path.read_bytes()
             if name == "pre-commit" and not body.startswith(DISPATCHER_HEADER):
                 validate_prior_owned_body(body, stat.S_IMODE(path.stat().st_mode), prek)
-            elif hashlib.sha256(body).hexdigest() not in (expected_hash, LEGACY_MANAGED_BODIES.get(name)) or stat.S_IMODE(path.stat().st_mode) != 0o755:
+            elif not qualified_managed_body(name, body, managed_bodies) or stat.S_IMODE(path.stat().st_mode) != 0o755:
                 raise RuntimeError(f"unknown or modified managed hook template: {name}")
     git_sample = selected_git_pre_push_sample(git)
-    original_pre_push = pre_push_inventory(hooks, prek, managed_hashes, git_sample)
+    original_pre_push = pre_push_inventory(hooks, prek, managed_bodies, git_sample)
 
     env = os.environ.copy()
     env["PREK_NO_FAST_PATH"] = "1"
@@ -560,19 +645,19 @@ def install_hooks(repro_argument: str, bootstrap_managed: bool, lock_held: bool 
         # Separate caller bootstrap: every ownership check above completed before
         # matching ensure creates any hook. Preserve existing pre-push entries.
         subprocess.run([str(repro), "hooks", "ensure", "--vcs", "."], cwd=root, env=env, check=True)
-        current_pre_push = pre_push_inventory(hooks, prek, managed_hashes, git_sample)
+        current_pre_push = pre_push_inventory(hooks, prek, managed_bodies, git_sample)
         expected_names = {"pre-push", "pre-push.repro-managed"} | (set(original_pre_push) & {"pre-push.sample", "pre-push.repro-local"})
         if set(current_pre_push) != expected_names:
             raise RuntimeError("matching bootstrap did not create qualified pre-push hooks")
         for name, snapshot in original_pre_push.items():
-            expected = (managed_bodies[name], 0o755) if name in managed_bodies else snapshot
-            if current_pre_push.get(name) != expected:
+            if not (managed_entry_matches(current_pre_push.get(name), managed_bodies[name]) if name in managed_bodies
+                    else current_pre_push.get(name) == snapshot):
                 raise RuntimeError(f"bootstrap changed existing pre-push body or mode: {name}")
-        for name, expected_hash in managed_hashes.items():
+        for name, expected_body in managed_bodies.items():
             target = hooks / name
             if target.is_symlink() or not target.is_file() or stat.S_IMODE(target.stat().st_mode) != 0o755:
                 raise RuntimeError(f"bootstrap produced unowned managed hook shape: {name}")
-            if hashlib.sha256(target.read_bytes()).hexdigest() != expected_hash:
+            if not managed_body_matches(target.read_bytes(), expected_body):
                 raise RuntimeError(f"bootstrap produced unexpected managed hook body: {name}")
         local = hooks / "pre-commit.repro-local"
         if local.is_symlink() or (local.exists() and not local.is_file()):
@@ -628,11 +713,12 @@ def install_hooks(repro_argument: str, bootstrap_managed: bool, lock_held: bool 
         for name in ("pre-push", "pre-push.repro-managed"):
             expected_push[name] = (managed_bodies[name], 0o755)
         expected_push["pre-push.repro-local"] = (canonical_push, 0o755)
-        if pre_push_inventory(hooks, prek, managed_hashes, git_sample) != expected_push:
+        found_push = pre_push_inventory(hooks, prek, managed_bodies, git_sample)
+        if not same_pre_push_inventory(found_push, expected_push, managed_bodies):
             raise RuntimeError("unexpected pre-push migration inventory")
-        for name, digest in managed_hashes.items():
+        for name, expected_body in managed_bodies.items():
             target = hooks / name
-            if target.is_symlink() or not target.is_file() or stat.S_IMODE(target.stat().st_mode) != 0o755 or hashlib.sha256(target.read_bytes()).hexdigest() != digest:
+            if target.is_symlink() or not target.is_file() or stat.S_IMODE(target.stat().st_mode) != 0o755 or not managed_body_matches(target.read_bytes(), expected_body):
                 raise RuntimeError("migration changed qualified managed hook: " + name)
         success = True
     finally:
@@ -646,7 +732,7 @@ def install_hooks(repro_argument: str, bootstrap_managed: bool, lock_held: bool 
                         target.unlink()
                 else:
                     atomic_write(target, snapshot[0], snapshot[1])
-            if pre_push_inventory(hooks, prek, managed_hashes, git_sample) != original_pre_push:
+            if pre_push_inventory(hooks, prek, managed_bodies, git_sample) != original_pre_push:
                 raise RuntimeError("failed migration did not restore original pre-push inventory")
         if subprocess.check_output([git, "config", "--null", "--show-origin", "--list"], cwd=root) != persisted_config:
             raise RuntimeError("persisted Git configuration changed during native installation")
@@ -864,7 +950,10 @@ def stray_entries(hooks: Path) -> list[Path]:
             and not re.fullmatch(r"pre-commit\.repro-local\.backup-[0-9a-f]{64}", path.name)]
 
 def installed_layout(hooks: Path, managed_bodies: dict[str, bytes], prek: str) -> bool:
-    """Whether hooks holds exactly what both install_hooks passes produce."""
+    """Whether hooks holds exactly what both install_hooks passes produce.
+
+    Each managed body as managed_body_matches compares them.
+    """
     expected = dict(managed_bodies)
     for kind in ("pre-commit", "pre-push"):
         expected[kind + ".repro-local"] = canonical_body(prek, kind)
@@ -874,8 +963,10 @@ def installed_layout(hooks: Path, managed_bodies: dict[str, bytes], prek: str) -
             metadata = path.lstat()
         except FileNotFoundError:
             return False
-        if (not stat.S_ISREG(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) != 0o755
-                or path.read_bytes() != body):
+        if not stat.S_ISREG(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) != 0o755:
+            return False
+        found = path.read_bytes()
+        if not (managed_body_matches(found, body) if name in managed_bodies else found == body):
             return False
     return True
 

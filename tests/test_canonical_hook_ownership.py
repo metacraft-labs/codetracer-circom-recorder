@@ -19,6 +19,10 @@ entry runs, on the same fixtures. Its cases without a Repro engine put
 STAND_IN_DISPATCHER where the engine's dispatcher would be: a fixed body that
 starts with the dispatcher header the installer recognises and is never run.
 Its engine cases need a real engine and fail without one.
+DevShellEntryInsideWorkspace reruns them with the fixtures inside a
+Reprobuild workspace, where the managed bodies the engine writes name a
+directory of the workspace; ManagedBodyComparison checks, on synthetic
+bodies, the comparison that lets that one line differ.
 
 PortableConfigNativePython checks the committed config's interpreter request:
 that Prek itself accepts the file, its source shape, and real Prek installing
@@ -421,6 +425,59 @@ class CommonHooksOwnership(OwnedRepositoryFixture, unittest.TestCase):
         hook.chmod(0o755)
         self.assert_installer_refuses("unknown or modified managed hook template")
 
+    def engine_managed_body_lines(self) -> tuple[list[bytes], int]:
+        """The engine's pre-commit.repro-managed lines, and where its refusal line is."""
+        repro = os.environ.get("REPROBUILD_REPRO") or shutil.which("repro")
+        if not repro:
+            self.fail("missing declared matching engine")
+        lines = INSTALLER.selected_managed_bodies(Path(repro), self.git)["pre-commit.repro-managed"].split(b"\n")
+        at = [index for index, line in enumerate(lines) if line.startswith(INSTALLER.REFUSAL_RECORD_DIR_ASSIGNMENT)]
+        self.assertEqual(len(at), 1, "control: the engine's managed body has no single refusal-record line")
+        return lines, at[0]
+
+    def test_managed_body_naming_another_workspace_directory_installs(self) -> None:
+        # A managed body the engine wrote for another place, a workspace this
+        # repository was in when the engine last wrote its hooks, is accepted:
+        # it differs from the engine's body here only in the directory it names
+        # (INSTALLER.REFUSAL_RECORD_DIR_ASSIGNMENT).
+        lines, at = self.engine_managed_body_lines()
+        repro = os.environ.get("REPROBUILD_REPRO") or shutil.which("repro")
+        for worktree in (self.primary, self.linked):
+            (worktree / ".pre-commit-config.yaml").write_text(SMOKE_CONFIG)
+        subprocess.run([repro, "hooks", "ensure", "--vcs", str(self.primary)], check=True, capture_output=True)
+        elsewhere = "/elsewhere/a workspace/.repro/build/reports/managed-hook-refusals/" + "0123456789abcdef" * 4
+        lines[at] = INSTALLER.REFUSAL_RECORD_DIR_ASSIGNMENT + INSTALLER.repro_shell_word(elsewhere.encode())
+        hook = self.primary / ".git/hooks/pre-commit.repro-managed"
+        hook.write_bytes(b"\n".join(lines))
+        hook.chmod(0o755)
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        command = [os.sys.executable, str(self.primary / "tools/install-canonical-hooks.py"), "--repro", repro]
+        for args in (["--bootstrap-managed"], []):
+            result = subprocess.run(command + args, cwd=self.primary, env=env, capture_output=True, text=True,
+                                    check=False)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        bodies = INSTALLER.selected_managed_bodies(Path(repro), self.git)
+        for name, body in bodies.items():
+            self.assertTrue(INSTALLER.managed_body_matches((self.primary / ".git/hooks" / name).read_bytes(), body), name)
+
+    def test_managed_body_with_a_changed_refusal_line_refuses_before_writes(self) -> None:
+        # The one line a managed body may differ in still has to be one the
+        # engine writes, and nothing beside it may differ.
+        lines, at = self.engine_managed_body_lines()
+        directory = INSTALLER.REFUSAL_RECORD_DIR_ASSIGNMENT + b"/elsewhere/ws/.repro/build/reports/managed-hook-refusals/" + b"0" * 64
+        for case, changed in (
+            ("command substitution", lines[:at] + [INSTALLER.REFUSAL_RECORD_DIR_ASSIGNMENT + b"$(touch pwned)"] + lines[at + 1:]),
+            ("directory and the next line", lines[:at] + [directory, b"touch pwned"] + lines[at + 2:]),
+            ("directory and an added line", lines[:at] + [directory, b"touch pwned"] + lines[at + 1:]),
+        ):
+            with self.subTest(case=case):
+                hook = self.primary / ".git/hooks/pre-commit.repro-managed"
+                hook.write_bytes(b"\n".join(changed))
+                hook.chmod(0o755)
+                self.assert_installer_refuses(
+                    "unknown or modified managed hook template: pre-commit.repro-managed", bootstrap=True)
+
     def test_broken_existing_and_local_links_refuse_before_writes(self) -> None:
         for name in ("pre-commit", "pre-commit.repro-local"):
             with self.subTest(name=name):
@@ -597,6 +654,116 @@ class SymlinkedTemporaryRootOwnership(CommonHooksOwnership):
         return alias
 
 
+class ManagedBodyComparison(unittest.TestCase):
+    """INSTALLER.managed_body_matches, on bodies of the shape Repro writes.
+
+    A managed body Repro wrote into a repository may name a directory of that
+    repository's workspace where the body generated in the installer's scratch
+    repository names '' (INSTALLER.REFUSAL_RECORD_DIR_ASSIGNMENT). Only that
+    one line may differ, and only between spellings Repro writes.
+    """
+
+    DIGEST = b"0123456789abcdef" * 4
+
+    @staticmethod
+    def body(word: bytes, tail: bytes = b"exit 0\n") -> bytes:
+        return (b"#!/usr/bin/env sh\n# reprobuild managed pre-commit hook\nset -eu\n"
+                + INSTALLER.REFUSAL_RECORD_DIR_ASSIGNMENT + word + b"\n"
+                + b"REPRO_REFUSAL_RECORD_NAME=pre-commit-contract-refusal.json\n"
+                + b"REPRO_INSTALLING_BUILD=/nix/store/0123-repro/bin/repro\n" + tail)
+
+    def directory(self, workspace: bytes) -> bytes:
+        return workspace + b"/.repro/build/reports/managed-hook-refusals/" + self.DIGEST
+
+    def test_accepts_each_directory_repro_writes(self) -> None:
+        scratch = self.body(b"''")
+        for word in (
+            b"''",
+            self.directory(b"/home/dev/workspace"),
+            self.directory(b""),
+            self.directory(b"/srv/ws@2+x=y:z%_-.d"),
+            b"'" + self.directory(b"/home/a developer/workspace") + b"'",
+            b"'" + self.directory(b"/home/o'\"'\"'brien/workspace") + b"'",
+            b"'" + self.directory(b"/home/a,b/workspace") + b"'",
+            b"'" + self.directory(b"/home/caf\xc3\xa9/workspace") + b"'",
+        ):
+            with self.subTest(word=word):
+                self.assertTrue(INSTALLER.managed_body_matches(self.body(word), scratch))
+                # Either side may name the directory: a scratch repository
+                # inside a workspace names one of its own.
+                self.assertTrue(INSTALLER.managed_body_matches(scratch, self.body(word)))
+
+    def test_refuses_any_other_spelling_or_value(self) -> None:
+        scratch = self.body(b"''")
+        for word in (
+            b"",
+            b"'",
+            b"$(touch pwned)",
+            b"`touch pwned`",
+            b"'$(touch pwned)'",
+            b'"' + self.directory(b"/home/dev/workspace") + b'"',
+            # Quoted though every character is one Repro leaves bare.
+            b"'" + self.directory(b"/home/dev/workspace") + b"'",
+            # Bare though Repro quotes a space, a comma and a quote.
+            self.directory(b"/home/a,b/workspace"),
+            b"'" + self.directory(b"/home/o'brien/workspace") + b"'",
+            self.directory(b"/home/dev/workspace") + b";touch pwned",
+            b"'" + self.directory(b"/home/dev/workspace") + b";touch pwned'",
+            b"'' # comment",
+            b"'' ",
+            self.directory(b"home/dev/workspace"),
+            b"/home/dev/workspace/.repro/build/reports/" + self.DIGEST,
+            b"/home/dev/workspace/.repro/build/reports/managed-hook-refusals/" + self.DIGEST.upper(),
+            b"/home/dev/workspace/.repro/build/reports/managed-hook-refusals/" + self.DIGEST[:-1],
+            b"/home/dev/workspace/.repro/build/reports/managed-hook-refusals/" + self.DIGEST + b"/x",
+        ):
+            with self.subTest(word=word):
+                self.assertIsNone(INSTALLER.refusal_record_dir_value(INSTALLER.REFUSAL_RECORD_DIR_ASSIGNMENT + word))
+                self.assertFalse(INSTALLER.managed_body_matches(self.body(word), scratch))
+
+    def test_refuses_any_other_difference(self) -> None:
+        scratch = self.body(b"''")
+        directory = self.directory(b"/home/dev/workspace")
+        line = INSTALLER.REFUSAL_RECORD_DIR_ASSIGNMENT + directory + b"\n"
+        for case, body in (
+            ("another line differs too", self.body(directory, b"exit 1\n")),
+            ("a line is added", self.body(directory, b"exit 0\ntouch pwned\n")),
+            ("the final newline is dropped", self.body(directory, b"exit 0")),
+            ("the line is indented", scratch.replace(INSTALLER.REFUSAL_RECORD_DIR_ASSIGNMENT + b"''\n", b"  " + line)),
+            ("the line is repeated", scratch.replace(INSTALLER.REFUSAL_RECORD_DIR_ASSIGNMENT + b"''\n", line + line)),
+            ("the line is dropped", scratch.replace(INSTALLER.REFUSAL_RECORD_DIR_ASSIGNMENT + b"''\n", b"")),
+            ("another assignment differs", scratch.replace(b"/nix/store/0123-repro", b"/nix/store/4567-repro")),
+        ):
+            with self.subTest(case=case):
+                self.assertNotEqual(body, scratch, "control")
+                self.assertFalse(INSTALLER.managed_body_matches(body, scratch))
+
+    def test_without_a_single_refusal_line_only_identical_bodies_match(self) -> None:
+        once = INSTALLER.REFUSAL_RECORD_DIR_ASSIGNMENT + b"''\n"
+        named = INSTALLER.REFUSAL_RECORD_DIR_ASSIGNMENT + self.directory(b"/home/dev/workspace") + b"\n"
+        # An engine from before the line: its bodies match only themselves.
+        without = self.body(b"''").replace(once, b"")
+        self.assertTrue(INSTALLER.managed_body_matches(without, without))
+        self.assertFalse(INSTALLER.managed_body_matches(self.body(b"''").replace(once, named), without))
+        # A body with the line twice: which one names the directory is unclear.
+        twice = self.body(b"''").replace(once, once + once)
+        changed = self.body(b"''").replace(once, named + once)
+        self.assertEqual(len(changed.split(b"\n")), len(twice.split(b"\n")), "control")
+        self.assertFalse(INSTALLER.managed_body_matches(changed, twice))
+
+    def test_reads_the_value_repro_wrote(self) -> None:
+        for word, value in (
+            (b"''", b""),
+            (self.directory(b"/w"), self.directory(b"/w")),
+            (b"'" + self.directory(b"/a b") + b"'", self.directory(b"/a b")),
+            (b"'" + self.directory(b"/o'\"'\"'b") + b"'", self.directory(b"/o'b")),
+        ):
+            with self.subTest(word=word):
+                self.assertEqual(INSTALLER.refusal_record_dir_value(INSTALLER.REFUSAL_RECORD_DIR_ASSIGNMENT + word), value)
+                self.assertEqual(INSTALLER.repro_shell_word(value), word)
+        self.assertIsNone(INSTALLER.refusal_record_dir_value(b"REPRO_REFUSAL_RECORD_NAME=x"))
+
+
 # A dispatcher for the cases that run without a Repro engine. The dev-shell
 # entry recognises one by INSTALLER.DISPATCHER_HEADER; the engine cases use the
 # engine's own.
@@ -696,13 +863,21 @@ class DevShellEntry(OwnedRepositoryFixture, unittest.TestCase):
         self.assertNotIn("Traceback", result.stdout + result.stderr)
         return (result.stdout + result.stderr).splitlines()
 
+    def assert_managed_body(self, path: Path, body: bytes) -> None:
+        """path holds body, one of selected_managed_bodies, as the engine writes it here.
+
+        Outside a workspace that is the very same bytes; see DevShellEntryInsideWorkspace.
+        """
+        self.assert_file(path, body, 0o755)
+
     def assert_installed(self, repro: str) -> None:
         bodies = INSTALLER.selected_managed_bodies(Path(repro), self.git)
         prek = INSTALLER.selected_tool("prek")
+        for name, body in bodies.items():
+            self.assert_managed_body(self.hooks / name, body)
         for kind in ("pre-commit", "pre-push"):
             bodies[kind + ".repro-local"] = INSTALLER.canonical_body(prek, kind)
-        for name, body in bodies.items():
-            self.assert_file(self.hooks / name, body, 0o755)
+            self.assert_file(self.hooks / (kind + ".repro-local"), bodies[kind + ".repro-local"], 0o755)
         names = {path.name for path in self.hooks.iterdir() if path.name.startswith(("pre-commit", "pre-push"))}
         self.assertEqual(names - {"pre-commit.sample", "pre-push.sample"}, set(bodies))
 
@@ -1140,6 +1315,65 @@ class DevShellEntryUnderSymlinkedSpacedRoot(DevShellEntry):
         alias.symlink_to(real, target_is_directory=True)
         self.assertTrue(alias.is_symlink())
         return alias
+
+
+class DevShellEntryInsideWorkspace(DevShellEntry):
+    """Rerun every dev-shell case with the fixtures inside a Reprobuild workspace.
+
+    The fixtures commit no repro.lock, so they are no workspace of their own;
+    here they lie in a directory holding `.repro/workspace-state.toml`, the
+    state file of an initialized workspace, as a developer's checkout lies in
+    theirs. The engine then bakes a directory of that workspace into every
+    managed body it writes into them (INSTALLER.REFUSAL_RECORD_DIR_ASSIGNMENT),
+    so those bodies differ from the ones the installer generates in its scratch
+    repository, outside the workspace, in that one line. The installer used to
+    refuse them, and every entry, with "unknown or modified managed hook
+    template". The engine cases also check that each managed body names this
+    workspace, so that they test the bodies a workspace gets.
+    """
+
+    def setUp(self) -> None:
+        # The engine's own way to name a workspace would name another one.
+        configured = os.environ.pop("REPRO_WORKSPACE_CONFIG", None)
+        if configured is not None:
+            self.addCleanup(os.environ.__setitem__, "REPRO_WORKSPACE_CONFIG", configured)
+        super().setUp()
+
+    def fixture_base(self, temporary: Path) -> Path:
+        self.workspace = temporary / "workspace"
+        (self.workspace / ".repro").mkdir(parents=True)
+        (self.workspace / ".repro/workspace-state.toml").write_text("# a scratch Reprobuild workspace\n")
+        return self.workspace
+
+    def assert_managed_body(self, path: Path, body: bytes) -> None:
+        self.assertFalse(path.is_symlink(), path)
+        self.assertTrue(path.is_file(), path)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o755, path)
+        found = path.read_bytes()
+        self.assertTrue(INSTALLER.managed_body_matches(found, body), path)
+        if path.name.endswith(".repro-managed"):
+            lines = [line for line in found.split(b"\n") if line.startswith(INSTALLER.REFUSAL_RECORD_DIR_ASSIGNMENT)]
+            value = INSTALLER.refusal_record_dir_value(lines[0]) if len(lines) == 1 else None
+            refusals = self.workspace / ".repro/build/reports/managed-hook-refusals"
+            self.assertTrue(
+                value and os.path.dirname(os.path.realpath(os.fsdecode(value))) == os.path.realpath(refusals),
+                f"control: {path} names no directory of the workspace {self.workspace}, so this case does not "
+                f"test the bodies a workspace gets: {lines}")
+
+    def test_plain_passes_install_and_reinstall(self) -> None:
+        # Both passes run directly, twice: the second bootstrap finds the
+        # bodies the engine wrote here and must accept them.
+        repro = self.engine()
+        self.use_smoke_config()
+        environment = os.environ.copy()
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        command = [os.sys.executable, str(self.primary / "tools/install-canonical-hooks.py"), "--repro", repro]
+        for args in (["--bootstrap-managed"], [], ["--bootstrap-managed"], []):
+            with self.subTest(args=args):
+                result = subprocess.run(command + args, cwd=self.primary, env=environment, capture_output=True,
+                                        text=True, check=False)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_installed(repro)
 
 
 class PortableConfigNativePython(unittest.TestCase):

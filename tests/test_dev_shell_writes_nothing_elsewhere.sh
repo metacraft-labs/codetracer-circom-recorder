@@ -33,13 +33,17 @@
 #   dispatchers, says so and never says it failed. Entered again, it writes
 #   nothing. Two entries at once install once on a fresh copy, write nothing
 #   on an installed one, and leave the dispatchers in both slots and no
-#   `.legacy` file.
+#   `.legacy` file. Last, from a copy inside a Reprobuild workspace (a
+#   directory holding `.repro/workspace-state.toml`) whose hooks the engine
+#   has written, naming a directory of that workspace, the shell installs;
+#   entered again, nothing in the workspace changes.
 #
 # Each of those entries, and each Git or prek command run on a copy, runs
 # with CI, GIT_DIR, GIT_WORK_TREE, GIT_COMMON_DIR, GIT_CONFIG and every
 # GIT_CONFIG_* variable unset, for that command only: with any of them
 # inherited the shell leaves the hooks alone by design, and CI's Nix setup
-# exports GIT_CONFIG_COUNT/KEY_n/VALUE_n.
+# exports GIT_CONFIG_COUNT/KEY_n/VALUE_n. REPRO_WORKSPACE_CONFIG, which would
+# name a workspace for every copy, is unset too.
 #
 # Last, entered from this checkout itself, with the environment the test was
 # given, the shell leaves the committed `.pre-commit-config.yaml`
@@ -73,7 +77,7 @@ elif [ "${DEV_SHELL_TEST_ALLOW_NO_ENGINE:-}" != 1 ]; then
   fail "no Repro engine: set REPROBUILD_REPRO or put repro on PATH. The engine arm needs one; DEV_SHELL_TEST_ALLOW_NO_ENGINE=1 runs the rest without it."
 fi
 
-DROP=(-u CI -u REPROBUILD_REPRO)
+DROP=(-u CI -u REPROBUILD_REPRO -u REPRO_WORKSPACE_CONFIG)
 for name in $(compgen -e); do
   case "$name" in
     GIT_DIR | GIT_WORK_TREE | GIT_COMMON_DIR | GIT_CONFIG | GIT_CONFIG_COUNT | GIT_CONFIG_PARAMETERS | GIT_CONFIG_KEY_* | GIT_CONFIG_VALUE_*)
@@ -96,7 +100,11 @@ enter() {
 # prints that and the modification time for every entry under DIR. `state
 # installed HOOKS ENGINE INSTALLER` prints every way HOOKS differs from what
 # both installation passes produce, from the bodies the engine and prek
-# generate, and fails if there is any.
+# generate, and fails if there is any; it compares the engine's bodies as the
+# installer does (managed_body_matches), since those the engine writes into a
+# workspace name a directory of it. `state names-workspace HOOKS INSTALLER
+# WORKSPACE` prints the directory each managed body in HOOKS names for its
+# refusal records, and fails unless each is one of WORKSPACE's.
 cat >"$SCRATCH/state.py" <<'EOF'
 import hashlib
 import importlib.util
@@ -123,6 +131,13 @@ def describe(path, mtime=False):
     return " ".join(fields)
 
 
+def load_installer(path):
+    spec = importlib.util.spec_from_file_location("installer", path)
+    installer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(installer)
+    return installer
+
+
 command, *arguments = sys.argv[1:]
 if command == "entry":
     print(describe(arguments[0]))
@@ -132,23 +147,37 @@ elif command == "tree":
         print(path.relative_to(top), describe(path, mtime=True))
 elif command == "installed":
     hooks, engine = Path(arguments[0]), Path(arguments[1])
-    spec = importlib.util.spec_from_file_location("installer", arguments[2])
-    installer = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(installer)
+    installer = load_installer(arguments[2])
     git, prek = installer.selected_tool("git"), installer.selected_tool("prek")
     expected = installer.selected_managed_bodies(engine, git)
+    managed = set(expected)
     for kind in ("pre-commit", "pre-push"):
         expected[kind + ".repro-local"] = installer.canonical_body(prek, kind)
     wrong = []
     for name, body in sorted(expected.items()):
         found = describe(hooks / name).split()[:3]
-        if found != ["file", hashlib.sha256(body).hexdigest(), "0755"]:
+        if name in managed:
+            right = found[0::2] == ["file", "0755"] and installer.managed_body_matches((hooks / name).read_bytes(), body)
+        else:
+            right = found == ["file", hashlib.sha256(body).hexdigest(), "0755"]
+        if not right:
             wrong.append(f"{name}: {' '.join(found)}")
     for path in sorted(hooks.iterdir()):
         if (path.name.startswith(("pre-commit", "pre-push")) and path.name not in expected
                 and not path.name.endswith(".sample")):
             wrong.append(f"{path.name}: no hook the installation writes")
     print("\n".join(wrong))
+    sys.exit(1 if wrong else 0)
+elif command == "names-workspace":
+    hooks, installer = Path(arguments[0]), load_installer(arguments[1])
+    refusals = os.path.realpath(os.path.join(arguments[2], ".repro/build/reports/managed-hook-refusals"))
+    wrong = False
+    for kind in ("pre-commit", "pre-push"):
+        body = (hooks / (kind + ".repro-managed")).read_bytes()
+        lines = [line for line in body.split(b"\n") if line.startswith(installer.REFUSAL_RECORD_DIR_ASSIGNMENT)]
+        value = installer.refusal_record_dir_value(lines[0]) if len(lines) == 1 else None
+        print(f"{kind}.repro-managed: {lines}")
+        wrong = wrong or not value or os.path.dirname(os.path.realpath(os.fsdecode(value))) != refusals
     sys.exit(1 if wrong else 0)
 else:
     sys.exit(f"state.py: unknown command {command}")
@@ -355,6 +384,32 @@ if [ -n "$engine" ]; then
   enter_twice_at_once "$copy" "$log" "$SCRATCH/engine-at-once-2.log" "REPROBUILD_REPRO=$engine"
   cat "$SCRATCH/engine-at-once-2.log" >>"$log"
   assert_installed "$copy" "$log"
+
+  # A copy inside a Reprobuild workspace, whose hooks the engine has written.
+  # The engine bakes a directory of the workspace into each managed body it
+  # writes there, so those bodies differ from the ones the installer generates
+  # outside it, and the installer used to refuse them and every entry
+  # ("unknown or modified managed hook template").
+  workspace="$SCRATCH/workspace"
+  mkdir -p "$workspace/.repro"
+  printf '# a scratch Reprobuild workspace\n' >"$workspace/.repro/workspace-state.toml"
+  copy="$workspace/circom-recorder"
+  own_copy "$copy"
+  hooks="$(hooks_of "$copy")"
+  log="$SCRATCH/engine-workspace.log"
+  (cd "$copy" && env "${DROP[@]}" "$engine" hooks ensure --vcs .) >"$log" 2>&1 \
+    || fail_log "control: the engine did not write the hooks of $copy" "$log"
+  named="$(state names-workspace "$hooks" "$copy/tools/install-canonical-hooks.py" "$workspace")" \
+    || fail "control: the engine's managed hooks in $copy name no directory of the workspace $workspace, so this arm does not test the hooks a workspace gets: $named"
+  enter "$copy" "$log" "REPROBUILD_REPRO=$engine" || fail_log "the dev shell did not start from $copy" "$log"
+  assert_installed "$copy" "$log"
+  state names-workspace "$hooks" "$copy/tools/install-canonical-hooks.py" "$workspace" >/dev/null \
+    || fail "$copy: the installed managed hooks name no directory of the workspace $workspace"
+  # Entered again: nothing in the workspace changes.
+  before="$(state tree "$workspace")"
+  enter "$copy" "$log" "REPROBUILD_REPRO=$engine" || fail_log "the dev shell did not start from $copy" "$log"
+  [ "$(state tree "$workspace")" = "$before" ] || fail_log "$copy: entering again changed the workspace" "$log"
+  ! grep -q '^git-hooks: ' "$log" || fail_log "$copy: entering again reported on the hooks" "$log"
 fi
 
 # --- This checkout ----------------------------------------------------------
