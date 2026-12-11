@@ -21,8 +21,9 @@ starts with the dispatcher header the installer recognises and is never run.
 Its engine cases need a real engine and fail without one.
 
 PortableConfigNativePython checks the committed config's interpreter request:
-its source shape, and real Prek installing a hook environment under it in a
-private repository, with and without a native Python on PATH.
+that Prek itself accepts the file, its source shape, and real Prek installing
+a hook environment under it in a private repository, with and without a
+native Python on PATH, and without the request.
 """
 from __future__ import annotations
 import importlib.util
@@ -50,6 +51,9 @@ CONFIG = ROOT / ".pre-commit-config.yaml"
 # CPython (src/languages/python/python.rs at the v0.2.17 tag).
 NATIVE_ONLY_REFUSAL = "No suitable system Python version found and downloads are disabled"
 MANAGED_PYTHON_RETRY = "Retrying venv creation with managed Python downloads"
+# The committed request: its top-level key line and the indented or blank
+# lines under it.
+REQUEST_BLOCK = re.compile(r"(?m)^default_language_version:.*\n(?:(?:[ \t]+.*)?\n)*")
 
 
 def top_level_block_mapping(text: str, key: str) -> dict[str, str] | None:
@@ -1152,17 +1156,66 @@ class PortableConfigNativePython(unittest.TestCase):
     the committed config itself.
     """
 
+    def prek_environment(self, base: Path, path: str) -> dict[str, str]:
+        """This environment, with Prek, uv and XDG stores that are new directories under base.
+
+        Git, uv, Prek and Python settings are dropped, and every proxy
+        variable names a closed local port, so a download can neither succeed
+        nor reach the network.
+        """
+        env = {
+            key: value for key, value in os.environ.items()
+            if not key.startswith(("GIT_", "UV_", "PREK_", "PYTHON", "VIRTUAL_ENV", "CONDA_"))
+            and key.lower() not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")
+        }
+        for name in (
+            "HOME", "PREK_HOME", "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR",
+            "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME",
+        ):
+            store = base / name.lower()
+            store.mkdir()
+            env[name] = str(store)
+        closed = "http://127.0.0.1:9"
+        env.update(
+            PATH=path, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+            HTTP_PROXY=closed, HTTPS_PROXY=closed, ALL_PROXY=closed)
+        return env
+
+    def validate(self, text: str) -> subprocess.CompletedProcess:
+        """Genuine `prek validate-config` on a private copy of text."""
+        prek = shutil.which("prek")
+        if prek is None:
+            self.fail("missing declared native tools: ['prek']")
+        temporary = tempfile.TemporaryDirectory(prefix="circom-validate-config-")
+        self.addCleanup(temporary.cleanup)
+        base = Path(temporary.name)
+        config = base / ".pre-commit-config.yaml"
+        config.write_text(text)
+        return subprocess.run(
+            [prek, "validate-config", str(config)], cwd=base,
+            env=self.prek_environment(base, os.environ.get("PATH", os.defpath)),
+            capture_output=True, text=True, timeout=120)
+
     def test_committed_config_requests_system_python(self) -> None:
         text = CONFIG.read_text()
+        # Prek itself loads the committed file. The line reader below would
+        # also accept shapes Prek refuses (see the next test), so it only
+        # reads a file Prek has accepted.
+        validation = self.validate(text)
+        self.assertEqual(validation.returncode, 0, validation.stdout + validation.stderr)
         request = top_level_block_mapping(text, "default_language_version")
         self.assertIsNotNone(
             request, "the committed config has no top-level default_language_version")
         self.assertEqual(
             request.get("python"), "system",
             f"default_language_version is {request}, not python: system")
+        # No committed hook asks for another interpreter of its own, which
+        # would take precedence over the request.
+        self.assertEqual(
+            re.findall(r"(?m)^[ \t]+(?:-[ \t]+)?[\"']?language_version[\"']?[ \t]*:.*$", text), [])
         # Mutation arm: the committed text with that key deleted reads as no
         # request at all, so the assertions above cannot pass vacuously.
-        deleted = re.sub(r"(?m)^default_language_version:.*\n(?:(?:[ \t]+.*)?\n)*", "", text)
+        deleted = REQUEST_BLOCK.sub("", text)
         self.assertNotEqual(deleted, text)
         self.assertIsNone(top_level_block_mapping(deleted, "default_language_version"))
         # Control: another request is read as itself, comment and quotes aside.
@@ -1172,17 +1225,53 @@ class PortableConfigNativePython(unittest.TestCase):
                 "default_language_version"),
             {"python": "python3.12"})
 
-    def install_probe_hook(self, native_python: str | None) -> tuple[subprocess.CompletedProcess, Path, Path]:
+    def test_prek_refuses_request_shapes_the_line_reader_accepts(self) -> None:
+        # Why the test above runs validate-config first: the line reader
+        # reads each of these as the request, and Prek loads none of them.
+        request = "default_language_version:\n  python: system\n"
+        for name, text in {
+            "tab-indented": request.replace("  ", "\t") + "repos: []\n",
+            "in a second document": "repos: []\n---\n" + request,
+            "followed by a quoted copy of the key":
+                request + "'default_language_version':\n  python: python3\nrepos: []\n",
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(
+                    top_level_block_mapping(text, "default_language_version"), {"python": "system"})
+                result = self.validate(text)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        # Control: the same request in one well-formed document is accepted.
+        result = self.validate(request + "repos: []\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_request_reader_refuses_shapes_it_does_not_read(self) -> None:
+        for name, text in {
+            "inline mapping": "default_language_version: {python: system}\n",
+            "nested block": "default_language_version:\n  python:\n    version: system\n",
+            "repeated name": "default_language_version:\n  python: system\n  python: python3\n",
+            "key twice":
+                "default_language_version:\n  python: system\nrepos: []\n"
+                "default_language_version:\n  python: python3\n",
+            "deeper entry": "default_language_version:\n  python: system\n    node: system\n",
+            "shallower entry": "default_language_version:\n    python: system\n  node: system\n",
+            "list item": "default_language_version:\n  - python: system\n",
+            "entry without a colon": "default_language_version:\n  python system\n",
+        }.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                top_level_block_mapping(text, "default_language_version")
+
+    def install_probe_hook(
+        self, native_python: str | None, request: bool = True,
+    ) -> tuple[subprocess.CompletedProcess, Path, Path]:
         """Run genuine `prek install --install-hooks` under the committed request.
 
         The private repository's config is the committed config's text up to
         its top-level `repos:` key, so Prek itself reads the committed
         `default_language_version`, followed by one local `language: python`
-        hook. PATH holds only git, prek and uv, plus native_python as python3
-        when given. The Prek, uv and XDG stores start empty, and every proxy
-        variable names a closed local port, so a download can neither succeed
-        nor reach the network. Returns Prek's result, its store and the PATH
-        directory.
+        hook. With request False the request block is deleted from that text.
+        PATH holds only git, prek and uv, plus native_python as python3 when
+        given, and the stores and proxies are prek_environment's. Returns
+        Prek's result, its store and the PATH directory.
         """
         tools = {name: shutil.which(name) for name in ("git", "prek", "uv")}
         missing = sorted(name for name, path in tools.items() if path is None)
@@ -1204,7 +1293,14 @@ class PortableConfigNativePython(unittest.TestCase):
         committed = CONFIG.read_text()
         repos = re.search(r"(?m)^repos:[ \t]*(?:#.*)?$", committed)
         self.assertIsNotNone(repos, "the committed config has no top-level repos key")
-        config = committed[:repos.start()] + (
+        header = committed[:repos.start()]
+        if not request:
+            header = REQUEST_BLOCK.sub("", header)
+        # The private config carries exactly the request under test.
+        self.assertEqual(
+            top_level_block_mapping(header, "default_language_version"),
+            {"python": "system"} if request else None)
+        config = header + (
             "repos:\n"
             "  - repo: local\n"
             "    hooks:\n"
@@ -1213,22 +1309,7 @@ class PortableConfigNativePython(unittest.TestCase):
             "        entry: python -c pass\n"
             "        language: python\n"
         )
-        env = {
-            key: value for key, value in os.environ.items()
-            if not key.startswith(("GIT_", "UV_", "PREK_", "PYTHON", "VIRTUAL_ENV", "CONDA_"))
-            and key.lower() not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")
-        }
-        for name in (
-            "HOME", "PREK_HOME", "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR",
-            "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME",
-        ):
-            store = base / name.lower()
-            store.mkdir()
-            env[name] = str(store)
-        closed = "http://127.0.0.1:9"
-        env.update(
-            PATH=str(bindir), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
-            HTTP_PROXY=closed, HTTPS_PROXY=closed, ALL_PROXY=closed)
+        env = self.prek_environment(base, str(bindir))
         repo = base / "repo"
         subprocess.run([tools["git"], "init", "--quiet", str(repo)], env=env, check=True)
         (repo / ".pre-commit-config.yaml").write_text(config)
@@ -1247,7 +1328,21 @@ class PortableConfigNativePython(unittest.TestCase):
             (store / "tools/python").exists(),
             sorted(str(path) for path in (store / "tools").rglob("*")))
         log = store / "prek.log"
-        self.assertNotIn(MANAGED_PYTHON_RETRY, log.read_text() if log.is_file() else "")
+        self.assertTrue(log.is_file(), sorted(str(path) for path in store.rglob("*")))
+        self.assertNotIn(MANAGED_PYTHON_RETRY, log.read_text())
+
+    def test_prek_retries_with_managed_python_without_the_request(self) -> None:
+        # Negative arm for the refusal above: the same header with the request
+        # deleted. Prek then goes on to a managed CPython download, which the
+        # closed proxy fails, instead of refusing.
+        result, store, _ = self.install_probe_hook(None, request=False)
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertNotIn(NATIVE_ONLY_REFUSAL, output)
+        log = store / "prek.log"
+        self.assertTrue(log.is_file(), sorted(str(path) for path in store.rglob("*")))
+        self.assertIn(MANAGED_PYTHON_RETRY, log.read_text())
+        self.assertTrue((store / "tools/python").is_dir())
 
     def test_prek_builds_hook_environment_on_native_python(self) -> None:
         # Positive control for the refusal above: the same request, with the
@@ -1266,7 +1361,6 @@ class PortableConfigNativePython(unittest.TestCase):
             [native, "-c", "import platform; print(platform.python_version())"],
             capture_output=True, text=True, check=True).stdout.strip()
         self.assertEqual((settings.get("home"), settings.get("version_info")), (str(bindir), version))
-
 
 if __name__ == "__main__":
     unittest.main()
