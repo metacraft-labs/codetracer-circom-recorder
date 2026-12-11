@@ -10,11 +10,12 @@
 #                            terraform-format, prettier
 #   owning lint              owning-lint (`just lint`)
 #
-# It also keeps two checks the flake's git-hooks.nix set has always run here,
-# so moving the commit-time rules into this file does not loosen them:
-# `check-merge-conflict`, and upstream's default 500 KB
-# `check-added-large-files` ceiling (`legacy-added-large-files`), which is
-# stricter than the standard set's 1024 KB.
+# It also keeps the two checks of the flake's git-hooks.nix set, which was
+# this repository's commit hook before this file, so moving the commit-time
+# rules here does not loosen them: `check-merge-conflict`, and upstream's
+# default 500 KB `check-added-large-files` ceiling
+# (`legacy-added-large-files`), which is stricter than the standard set's
+# 1024 KB.
 #
 # The standard block is devops-modules' `git-hooks/mcl-standard-hooks.yaml`,
 # with `rev:` pinned to a devops-modules sha. It is the portable form because
@@ -68,9 +69,10 @@
 # was adopted: 87 tracked files, 0 `*.ct` recordings, 0 over the 1024 KB
 # ceiling.
 #
-# `./flake.nix` also wires a hook set through git-hooks.nix. That set is NOT
-# installed on commit; it runs wherever the flake's `checks` output is
-# evaluated (`nix flake check`).
+# `./flake.nix` still defines a hook set through git-hooks.nix (`preCommit`),
+# but nothing runs it: it is not installed on commit, and the flake has no
+# `checks` output, so `nix flake check` does not evaluate it either. Wiring
+# one, or dropping the set, is left open.
 
 default_language_version:
   python: system
@@ -88,9 +90,10 @@ repos:
       # argument silently halves the ceiling.
       - id: check-added-large-files
         args: ["--maxkb=1024"]
-      # This repository's preexisting, stricter 500 KB ceiling (the flake's
-      # git-hooks.nix set runs upstream's default). Kept beside the standard
-      # member so adopting the set does not raise the limit here.
+      # This repository's preexisting, stricter 500 KB ceiling (upstream's
+      # default, which the flake's git-hooks.nix set applied while it was the
+      # commit hook). Kept beside the standard member so adopting the set does
+      # not raise the limit here.
       - id: check-added-large-files
         alias: legacy-added-large-files
         name: legacy added large files (500 KiB)

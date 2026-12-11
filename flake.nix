@@ -29,9 +29,12 @@
       system:
       let
         pkgs = import nixpkgs { inherit system; };
-        # The flake's hook set, run by `nix flake check` and CI's shared lint
-        # workflow. The commit-time hook runs the committed
-        # .pre-commit-config.yaml instead (installGitHooks below).
+        # git-hooks.nix's hook set, this repository's commit hook before the
+        # committed .pre-commit-config.yaml, which keeps its two checks.
+        # Nothing evaluates it now: the flake has no `checks` output, and since
+        # the hooks moved to prek (installGitHooks below) nothing uses its
+        # pre-commit package either. Wiring a `checks` output, or dropping it
+        # with the git-hooks input, is left open.
         preCommit = git-hooks.lib.${system}.run {
           src = ./.;
           hooks = {
