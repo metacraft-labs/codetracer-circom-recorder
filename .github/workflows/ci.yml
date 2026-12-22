@@ -70,8 +70,9 @@ jobs:
           gh-token: ${{ steps.ci_token.outputs.token }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
-          attic-cache: ${{ vars.ATTIC_CACHE }}
+          # Read the private cache only: without `attic-cache` nothing is
+          # uploaded from this job.
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
 
       - name: Dev shell writes nothing into other repositories
@@ -86,8 +87,9 @@ jobs:
           gh-token: ${{ steps.ci_token.outputs.token }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
-          attic-cache: ${{ vars.ATTIC_CACHE }}
+          # Read the private cache only: without `attic-cache` nothing is
+          # uploaded from this job.
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
 
       - name: Recipe tools resolve under nix-mode provisioning
