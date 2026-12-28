@@ -151,6 +151,15 @@ fn wasm_exception_label(code: i32) -> &'static str {
 struct WitnessCalculation {
     witness: Vec<BigUint>,
     logs: Vec<String>,
+    error: Option<String>,
+}
+
+fn take_witness_logs(store: Store<WitnessRuntime>) -> (Vec<String>, Option<i32>, String) {
+    let mut runtime = store.into_data();
+    if !runtime.log_buffer.is_empty() {
+        runtime.logs.push(runtime.log_buffer);
+    }
+    (runtime.logs, runtime.error_code, runtime.error_text)
 }
 
 fn read_message_from_caller(caller: &mut Caller<'_, WitnessRuntime>) -> Option<String> {
@@ -340,8 +349,15 @@ fn calculate_witness(
     eprintln!("Circuit prime: {}", prime);
 
     // Initialize the witness calculator.
-    init.call(&mut store, &[Val::I32(0)], &mut [])
-        .map_err(|e| witness_trap_err(&store, e))?;
+    if let Err(e) = init.call(&mut store, &[Val::I32(0)], &mut []) {
+        let msg = format!("{}", witness_trap_err(&store, e));
+        let (logs, _, _) = take_witness_logs(store);
+        return Ok(WitnessCalculation {
+            witness: Vec::new(),
+            logs,
+            error: Some(msg.trim_end().to_string()),
+        });
+    }
 
     // Set input signals.
     let mut input_counter = 0usize;
@@ -390,13 +406,19 @@ fn calculate_witness(
                     .map_err(wasm_err)?;
             }
 
-            set_input_signal
-                .call(
-                    &mut store,
-                    &[Val::I32(h_msb), Val::I32(h_lsb), Val::I32(i as i32)],
-                    &mut [],
-                )
-                .map_err(|e| witness_trap_err(&store, e))?;
+            if let Err(e) = set_input_signal.call(
+                &mut store,
+                &[Val::I32(h_msb), Val::I32(h_lsb), Val::I32(i as i32)],
+                &mut [],
+            ) {
+                let msg = format!("{}", witness_trap_err(&store, e));
+                let (logs, _, _) = take_witness_logs(store);
+                return Ok(WitnessCalculation {
+                    witness: Vec::new(),
+                    logs,
+                    error: Some(msg.trim_end().to_string()),
+                });
+            }
             input_counter += 1;
         }
     }
@@ -426,23 +448,25 @@ fn calculate_witness(
         witness.push(from_array32_le(&arr));
     }
 
-    let mut runtime = store.into_data();
-    if !runtime.log_buffer.is_empty() {
-        runtime.logs.push(runtime.log_buffer);
-    }
+    let (logs, error_code, error_text) = take_witness_logs(store);
 
-    if let Some(code) = runtime.error_code {
-        let text = if runtime.error_text.is_empty() {
+    if let Some(code) = error_code {
+        let text = if error_text.is_empty() {
             wasm_exception_label(code).to_string()
         } else {
-            runtime.error_text
+            error_text
         };
-        return Err(eyre!("{}", text.trim_end()));
+        return Ok(WitnessCalculation {
+            witness,
+            logs,
+            error: Some(text.trim_end().to_string()),
+        });
     }
 
     Ok(WitnessCalculation {
         witness,
-        logs: runtime.logs,
+        logs,
+        error: None,
     })
 }
 
@@ -563,6 +587,14 @@ pub struct CircomTracer {
     field_type_id: Option<codetracer_trace_types::TypeId>,
     bool_type_id: Option<codetracer_trace_types::TypeId>,
     paths: LineCountedPaths,
+    /// Parse error raised when evaluation reaches a definition that
+    /// could not be parsed.
+    reached_error: Option<String>,
+    /// When the witness calculator failed an assertion, the template
+    /// instance prefix and source line of that assertion.
+    assert_stop: Option<(String, u32)>,
+    /// Set after the failing assertion line has been recorded.
+    stopped_after_assert: bool,
 }
 
 impl CircomTracer {
@@ -768,6 +800,7 @@ impl CircomTracer {
                     WitnessCalculation {
                         witness,
                         logs: Vec::new(),
+                        error: None,
                     },
                     None,
                 ),
@@ -777,6 +810,7 @@ impl CircomTracer {
                         WitnessCalculation {
                             witness: Vec::new(),
                             logs: Vec::new(),
+                            error: Some(msg.clone()),
                         },
                         Some(msg),
                     )
@@ -785,13 +819,17 @@ impl CircomTracer {
         } else {
             // WASM backend: use wasmtime
             match calculate_witness(&wasm_path, &inputs) {
-                Ok(result) => (result, None),
+                Ok(result) => {
+                    let err = result.error.clone();
+                    (result, err)
+                }
                 Err(err) => {
                     let msg = format!("{err}");
                     (
                         WitnessCalculation {
                             witness: Vec::new(),
                             logs: Vec::new(),
+                            error: Some(msg.clone()),
                         },
                         Some(msg),
                     )
@@ -799,7 +837,7 @@ impl CircomTracer {
             }
         };
         let (witness_result, witness_error) = witness_result;
-        let WitnessCalculation { witness, logs } = witness_result;
+        let WitnessCalculation { witness, logs, .. } = witness_result;
         eprintln!("Computed witness with {} elements", witness.len());
         tracer.emit_circom_logs(&logs);
 
@@ -839,7 +877,7 @@ impl CircomTracer {
         let component_instances = parse_component_instances(source_code);
 
         // -- 7. Emit trace events --------------------------------------------------------
-        tracer.emit_source_trace(
+        if let Err(err) = tracer.emit_source_trace(
             source_path,
             &source_map,
             &signal_decls,
@@ -849,7 +887,12 @@ impl CircomTracer {
             &values,
             compiler_srcmap.as_ref(),
             &source_files,
-        )?;
+            witness_error.as_deref(),
+        ) {
+            let msg = format!("{err}");
+            tracer.finish_with_error("recorder_error", &msg)?;
+            return Err(err);
+        }
 
         // Close the <toplevel> call that start() opened.
         TraceWriter::register_return(&mut *tracer.writer, NONE_VALUE);
@@ -892,6 +935,9 @@ impl CircomTracer {
             field_type_id: None,
             bool_type_id: None,
             paths: LineCountedPaths::default(),
+            reached_error: None,
+            assert_stop: None,
+            stopped_after_assert: false,
         };
 
         // The recording holds a copy of every source file the circuit
@@ -1067,6 +1113,7 @@ impl CircomTracer {
                     WitnessCalculation {
                         witness,
                         logs: Vec::new(),
+                        error: None,
                     },
                     None,
                 ),
@@ -1074,24 +1121,29 @@ impl CircomTracer {
                     WitnessCalculation {
                         witness: Vec::new(),
                         logs: Vec::new(),
+                        error: Some(format!("C++ witness generator failed: {err}")),
                     },
                     Some(format!("C++ witness generator failed: {err}")),
                 ),
             }
         } else {
             match calculate_witness(&wasm_path, &inputs) {
-                Ok(result) => (result, None),
+                Ok(result) => {
+                    let err = result.error.clone();
+                    (result, err)
+                }
                 Err(err) => (
                     WitnessCalculation {
                         witness: Vec::new(),
                         logs: Vec::new(),
+                        error: Some(format!("{err}")),
                     },
                     Some(format!("{err}")),
                 ),
             }
         };
         let (witness_result, witness_error) = witness_result;
-        let WitnessCalculation { witness, logs } = witness_result;
+        let WitnessCalculation { witness, logs, .. } = witness_result;
         tracer.emit_circom_logs(&logs);
 
         let mut values: HashMap<String, i64> = HashMap::new();
@@ -1111,7 +1163,7 @@ impl CircomTracer {
         let templates = parse_template_definitions(source_code);
         let component_instances = parse_component_instances(source_code);
 
-        tracer.emit_source_trace(
+        if let Err(err) = tracer.emit_source_trace(
             source_path,
             &source_map,
             &signal_decls,
@@ -1121,7 +1173,12 @@ impl CircomTracer {
             &values,
             None,
             &source_files,
-        )?;
+            witness_error.as_deref(),
+        ) {
+            let msg = format!("{err}");
+            tracer.finish_with_error("recorder_error", &msg)?;
+            return Err(err);
+        }
 
         // Close the <toplevel> call that start() opened.
         TraceWriter::register_return(&mut *tracer.writer, NONE_VALUE);
@@ -1176,13 +1233,14 @@ impl CircomTracer {
         values: &HashMap<String, i64>,
         _compiler_srcmap: Option<&CompilerSourceMap>,
         source_files: &[SourceFile],
+        witness_error: Option<&str>,
     ) -> Result<()> {
         let field_type_id = self.field_type_id.unwrap();
+        self.assert_stop = witness_error.and_then(parse_assert_stop);
+        self.stopped_after_assert = false;
 
-        // Parse every included file before registering functions so a
-        // template, function or bus that lives in an `include` is
-        // evaluated, and so a construct the evaluator cannot parse
-        // fails here with the file and line.
+        // Parse every included file. A definition that cannot be parsed
+        // keeps its error and raises it only when evaluation reaches it.
         let mut parsed_tmpls = Vec::new();
         let mut parsed_fns = Vec::new();
         let mut parsed_buses = Vec::new();
@@ -1530,6 +1588,10 @@ impl CircomTracer {
         // Close the call_entry above for `main`.
         TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
 
+        if let Some(err) = self.reached_error.take() {
+            return Err(eyre!("{err}"));
+        }
+
         Ok(())
     }
 
@@ -1560,6 +1622,13 @@ impl CircomTracer {
         let Some(template) = tmpl_map.get(template_name) else {
             return HashMap::new();
         };
+        if let Some(err) = &template.parse_error {
+            self.reached_error = Some(err.clone());
+            return HashMap::new();
+        }
+        if self.stopped_after_assert {
+            return HashMap::new();
+        }
         let step_file: &Path = if template.file.as_os_str().is_empty() {
             source_path
         } else {
@@ -1623,6 +1692,9 @@ impl CircomTracer {
         let mut comp_outputs: HashMap<String, HashMap<String, i64>> = HashMap::new();
 
         for ev in events {
+            if self.stopped_after_assert {
+                break;
+            }
             match &ev.kind {
                 EvalEventKind::Step => {
                     TraceWriter::register_step(&mut *self.writer, step_file, Line(ev.line as i64));
@@ -1717,6 +1789,16 @@ impl CircomTracer {
                     comp_outputs.insert(comp_name.clone(), outputs);
 
                     TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
+                    if self.stopped_after_assert {
+                        break;
+                    }
+                }
+            }
+            if let Some((ref tmpl, line)) = self.assert_stop {
+                if (template_name == tmpl || tmpl.starts_with(&format!("{template_name}_")))
+                    && ev.line == line
+                {
+                    self.stopped_after_assert = true;
                 }
             }
         }
@@ -1842,6 +1924,27 @@ fn bigint_to_i64(val: &BigUint) -> i64 {
 // ---------------------------------------------------------------------------
 // Circom source parser helpers
 // ---------------------------------------------------------------------------
+
+/// Circom reports a failed assertion as
+/// `Error in template Name_0 line: N`.
+fn parse_assert_stop(message: &str) -> Option<(String, u32)> {
+    let marker = "Error in template ";
+    let start = message.find(marker)? + marker.len();
+    let rest = &message[start..];
+    let line_marker = " line: ";
+    let line_at = rest.find(line_marker)?;
+    let instance = rest[..line_at].trim();
+    let template = match instance.rsplit_once('_') {
+        Some((name, suffix)) if suffix.chars().all(|c| c.is_ascii_digit()) => name,
+        _ => instance,
+    };
+    let line = rest[line_at + line_marker.len()..]
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    Some((template.to_string(), line))
+}
 
 /// Parse signal declarations from Circom source code.
 fn parse_signal_declarations(source: &str) -> Vec<SignalDecl> {
