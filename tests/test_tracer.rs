@@ -5510,7 +5510,7 @@ fn test_parser_forms_record_values() {
     for (name, value) in [
         ("tagged", 0),
         ("prod", 18),
-        ("powed", 512),
+        ("powed", 64),
         ("out", 16),
         ("sum", 0),
     ] {
@@ -5548,4 +5548,377 @@ fn test_unsupported_construct_errors_with_file_and_line() {
         combined.contains("line 9") || combined.contains(":9"),
         "error must name the line of `var t = ~0;`; got:\n{combined}"
     );
+    assert_valid_ct_file(&out_dir);
+    let _doc = decode_ct_full(
+        "test_unsupported_construct_errors_with_file_and_line",
+        &out_dir,
+    );
+}
+
+fn decode_special_texts(doc: &serde_json::Value) -> Vec<String> {
+    doc["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|e| e["kind"] == "io" || e["kind"] == "special")
+        .filter_map(|e| {
+            e["text"]
+                .as_str()
+                .or_else(|| e["content"].as_str())
+                .map(|s| s.to_string())
+        })
+        .collect()
+}
+
+fn last_int_var(vars: &[(String, i64)], name: &str) -> Option<i64> {
+    vars.iter().rev().find(|(n, _)| n == name).map(|(_, v)| *v)
+}
+
+#[test]
+fn test_power_operator_is_left_associative() {
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp_dir.path().join("traces");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let source_path = test_programs_dir().join("parser_forms_test.circom");
+    run_tracer_on_file(&source_path, &out_dir);
+
+    let doc = decode_ct_full("test_power_operator_is_left_associative", &out_dir);
+    let vars = observed_int_vars(&doc);
+    assert_eq!(
+        last_int_var(&vars, "powed"),
+        Some(64),
+        "2 ** 3 ** 2 must be (2 ** 3) ** 2 = 64; observed = {vars:?}"
+    );
+}
+
+#[test]
+fn test_unused_included_template_with_reverse_assign_records() {
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp_dir.path().join("traces");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let source_path = test_programs_dir().join("review_circuit.circom");
+    run_tracer_on_file(&source_path, &out_dir);
+
+    let doc = decode_ct_full(
+        "test_unused_included_template_with_reverse_assign_records",
+        &out_dir,
+    );
+    let vars = observed_int_vars(&doc);
+    assert_eq!(
+        last_int_var(&vars, "iz_zero"),
+        Some(1),
+        "IsZero(0) must record 1; observed = {vars:?}"
+    );
+    assert_eq!(
+        last_int_var(&vars, "iz_one"),
+        Some(0),
+        "IsZero(1) must record 0; observed = {vars:?}"
+    );
+}
+
+#[test]
+fn test_unused_unparsed_template_does_not_abort_recording() {
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp_dir.path().join("traces");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let source_path = test_programs_dir().join("unused_bad_template_main.circom");
+    run_tracer_on_file(&source_path, &out_dir);
+
+    let doc = decode_ct_full(
+        "test_unused_unparsed_template_does_not_abort_recording",
+        &out_dir,
+    );
+    let vars = observed_int_vars(&doc);
+    assert_eq!(
+        last_int_var(&vars, "y"),
+        Some(5),
+        "UsedOk should compute y = 5 even though UnusedBad cannot be parsed; observed = {vars:?}"
+    );
+}
+
+#[test]
+fn test_parse_error_raised_when_main_reaches_definition() {
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp_dir.path().join("traces");
+    let source_path = test_programs_dir().join("used_bad_template.circom");
+
+    let output = run_recorder_cli(&[
+        "record",
+        source_path.to_str().unwrap(),
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+    ]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !output.status.success(),
+        "reaching an unparsed template must not exit 0; stdout={stdout} stderr={stderr}"
+    );
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        combined.contains("unused_bad_template.circom"),
+        "error must name the file of the reached definition; got:\n{combined}"
+    );
+    assert_valid_ct_file(&out_dir);
+    let _doc = decode_ct_full(
+        "test_parse_error_raised_when_main_reaches_definition",
+        &out_dir,
+    );
+}
+
+#[test]
+fn test_log_before_failed_assert_is_kept() {
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp_dir.path().join("traces");
+    let source_path = test_programs_dir().join("log_before_assert.circom");
+
+    let output = run_recorder_cli(&[
+        "record",
+        source_path.to_str().unwrap(),
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+    ]);
+    assert!(
+        !output.status.success(),
+        "failed assertion must not exit 0; stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_valid_ct_file(&out_dir);
+    let doc = decode_ct_full("test_log_before_failed_assert_is_kept", &out_dir);
+    let texts = decode_special_texts(&doc);
+    assert!(
+        texts.iter().any(|t| t.contains("before-assert")),
+        "log() before the failed assertion must be kept; texts = {texts:?}"
+    );
+}
+
+#[test]
+fn test_steps_after_failed_assert_are_not_recorded() {
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp_dir.path().join("traces");
+    let source_path = test_programs_dir().join("log_before_assert.circom");
+
+    let output = run_recorder_cli(&[
+        "record",
+        source_path.to_str().unwrap(),
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+    ]);
+    assert!(
+        !output.status.success(),
+        "failed assertion must not exit 0; stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc = decode_ct_full("test_steps_after_failed_assert_are_not_recorded", &out_dir);
+    let events = doc["events"].as_array().expect("events");
+    let after_lines: Vec<i64> = events
+        .iter()
+        .filter(|e| e["kind"] == "step")
+        .filter_map(|e| e["line"].as_i64())
+        .filter(|line| (13..=14).contains(line))
+        .collect();
+    assert!(
+        after_lines.is_empty(),
+        "steps after the failed assertion (lines 12-14) must not be recorded; got {after_lines:?}"
+    );
+    let vars = observed_int_vars(&doc);
+    assert!(
+        !vars.iter().any(|(n, v)| n == "after" && *v == 99),
+        "the assignment after the failed assertion must not be recorded; observed = {vars:?}"
+    );
+    assert!(
+        vars.iter().any(|(n, v)| n == "out" && *v == 1),
+        "the assignment before the failed assertion must stay; observed = {vars:?}"
+    );
+}
+
+#[test]
+fn test_array_signal_assignment_copies_elements() {
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp_dir.path().join("traces");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let source_path = test_programs_dir().join("array_copy_test.circom");
+    run_tracer_on_file(&source_path, &out_dir);
+
+    let doc = decode_ct_full("test_array_signal_assignment_copies_elements", &out_dir);
+    let vars = observed_int_vars(&doc);
+    assert_eq!(
+        last_int_var(&vars, "b0"),
+        Some(3),
+        "b[0] must copy a[0] = 3; observed = {vars:?}"
+    );
+    assert_eq!(
+        last_int_var(&vars, "b1"),
+        Some(5),
+        "b[1] must copy a[1] = 5; observed = {vars:?}"
+    );
+}
+
+#[test]
+fn test_parser_new_forms_record_values() {
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp_dir.path().join("traces");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let source_path = test_programs_dir().join("parser_new_forms.circom");
+    run_tracer_on_file(&source_path, &out_dir);
+
+    let doc = decode_ct_full("test_parser_new_forms_record_values", &out_dir);
+    let vars = observed_int_vars(&doc);
+    for (name, value) in [
+        ("from_array", 10),
+        ("from_while", 10),
+        ("from_intdiv", 3),
+        ("from_rev", 11),
+        ("from_comp", 11),
+    ] {
+        assert_eq!(
+            last_int_var(&vars, name),
+            Some(value),
+            "expected `{name}` = {value}; observed = {vars:?}"
+        );
+    }
+}
+
+fn circom_bin() -> String {
+    std::env::var("CIRCOM_BIN").unwrap_or_else(|_| "circom".to_string())
+}
+
+fn parse_wtns(path: &Path) -> Vec<u64> {
+    let data = std::fs::read(path).expect("read wtns");
+    assert!(data.len() >= 12, "wtns too small");
+    assert_eq!(&data[0..4], b"wtns");
+    let num_sections = u32::from_le_bytes(data[8..12].try_into().unwrap());
+    let mut pos = 12usize;
+    let mut n8 = 0usize;
+    let mut witness_count = 0usize;
+    let mut witness_data_start = 0usize;
+    for _ in 0..num_sections {
+        let section_type = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+        let section_size = u64::from_le_bytes(data[pos + 4..pos + 12].try_into().unwrap()) as usize;
+        pos += 12;
+        if section_type == 1 {
+            n8 = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+            witness_count =
+                u32::from_le_bytes(data[pos + 4 + n8..pos + 8 + n8].try_into().unwrap()) as usize;
+        } else if section_type == 2 {
+            witness_data_start = pos;
+        }
+        pos += section_size;
+    }
+    assert!(n8 > 0 && witness_count > 0 && witness_data_start > 0);
+    let mut witness = Vec::with_capacity(witness_count);
+    let mut wpos = witness_data_start;
+    for _ in 0..witness_count {
+        let mut bytes = [0u8; 8];
+        let take = n8.min(8);
+        bytes[..take].copy_from_slice(&data[wpos..wpos + take]);
+        witness.push(u64::from_le_bytes(bytes));
+        wpos += n8;
+    }
+    witness
+}
+
+fn local_signal_name(full_name: &str) -> String {
+    full_name
+        .rsplit('.')
+        .next()
+        .unwrap_or(full_name)
+        .to_string()
+}
+
+#[test]
+fn test_review_circuit_signals_match_circom_witness() {
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp_dir.path().join("traces");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let source_path = test_programs_dir().join("review_circuit.circom");
+    run_tracer_on_file(&source_path, &out_dir);
+
+    let compile_dir = tmp_dir.path().join("compile");
+    std::fs::create_dir_all(&compile_dir).unwrap();
+    let compile = Command::new(circom_bin())
+        .arg(&source_path)
+        .arg("--wasm")
+        .arg("--sym")
+        .arg("--O0")
+        .arg("-o")
+        .arg(&compile_dir)
+        .output()
+        .expect("run circom");
+    assert!(
+        compile.status.success(),
+        "circom compile failed: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let stem = "review_circuit";
+    let js_dir = compile_dir.join(format!("{stem}_js"));
+    let wasm = js_dir.join(format!("{stem}.wasm"));
+    let witness_js = js_dir.join("generate_witness.js");
+    let input_json = compile_dir.join("input.json");
+    let wtns = compile_dir.join("witness.wtns");
+    std::fs::write(&input_json, "{\"dummy\":0}").unwrap();
+    let node = Command::new("node")
+        .arg(&witness_js)
+        .arg(&wasm)
+        .arg(&input_json)
+        .arg(&wtns)
+        .output()
+        .expect("run circom witness calculator");
+    assert!(
+        node.status.success(),
+        "circom calculator failed: {}",
+        String::from_utf8_lossy(&node.stderr)
+    );
+
+    let witness = parse_wtns(&wtns);
+    let sym = std::fs::read_to_string(compile_dir.join(format!("{stem}.sym"))).expect("read .sym");
+    let doc = decode_ct_full("test_review_circuit_signals_match_circom_witness", &out_dir);
+    let vars = observed_int_vars(&doc);
+
+    let mut compared = 0usize;
+    for line in sym.lines() {
+        let parts: Vec<&str> = line.splitn(4, ',').collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let witness_index: usize = parts[0].parse().expect("witness index");
+        if witness_index >= witness.len() {
+            continue;
+        }
+        let full_name = parts[3];
+        if full_name == "one" {
+            continue;
+        }
+        let expected = witness[witness_index] as i64;
+        let local = local_signal_name(full_name);
+        assert!(
+            vars.iter().any(|(n, v)| {
+                (n == &local || n.ends_with(&format!(".{local}"))) && *v == expected
+            }),
+            "signal {full_name} (local {local}) witness value {expected} missing from recording; observed = {vars:?}"
+        );
+        compared += 1;
+    }
+    assert!(
+        compared >= 20,
+        "expected to compare every circuit signal with the calculator witness, compared {compared}"
+    );
+
+    for (name, value) in [
+        ("iz_zero", 1),
+        ("iz_one", 0),
+        ("lt_yes", 1),
+        ("lt_no", 0),
+        ("bits0", 1),
+        ("bits1", 0),
+        ("bits2", 1),
+        ("bits3", 0),
+    ] {
+        assert_eq!(
+            last_int_var(&vars, name),
+            Some(value),
+            "expected `{name}` = {value}; observed = {vars:?}"
+        );
+    }
 }

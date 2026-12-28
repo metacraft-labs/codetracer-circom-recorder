@@ -4,13 +4,14 @@ pragma circom 2.0.0;
 //   * `signal input a[3];`
 //   * `signal output {tag} tagged <== ...;`
 //   * several signals in one declaration, including a shared assignment
-//   * `**` stronger than `*` and right-associative
+//   * `**` stronger than `*` and left-associative, matching the
+//     compiler grammar (`Expression3` in lang.lalrpop)
 //
 // Computation with default inputs a = [0, 0, 0]:
 //   sum = 0
 //   tagged = 0
 //   prod = 2 * 3 ** 2 = 18
-//   powed = 2 ** 3 ** 2 = 2 ** 9 = 512
+//   powed = 2 ** 3 ** 2 = (2 ** 3) ** 2 = 64
 //   out = 16
 template ParserForms() {
     signal input a[3];
