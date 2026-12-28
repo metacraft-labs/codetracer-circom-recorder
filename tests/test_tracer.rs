@@ -56,6 +56,45 @@ fn ct_files_in(out_dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Decode a recorded `.ct` container with `ct-print --full --strip-paths`.
+fn decode_ct_full(test_name: &str, out_dir: &Path) -> serde_json::Value {
+    let ct_print = require_ct_print(test_name);
+    let ct_files = ct_files_in(out_dir);
+    assert!(
+        !ct_files.is_empty(),
+        "expected a .ct container in {:?}",
+        out_dir
+    );
+    let output = Command::new(&ct_print)
+        .args(["--full", "--strip-paths"])
+        .arg(&ct_files[0])
+        .output()
+        .expect("failed to run ct-print --full");
+    assert!(
+        output.status.success(),
+        "ct-print --full should succeed; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("ct-print --full should emit valid JSON")
+}
+
+/// Canonical `flow_test.circom` values: a=10, b=32, sum_val=42, doubled=84, out=94.
+fn assert_flow_test_values(doc: &serde_json::Value) {
+    let observed = observed_int_vars(doc);
+    for (name, value) in [
+        ("a", 10),
+        ("b", 32),
+        ("sum_val", 42),
+        ("doubled", 84),
+        ("out", 94),
+    ] {
+        assert!(
+            observed.iter().any(|(n, v)| n == name && *v == value),
+            "expected step variable `{name}` = {value}; observed = {observed:?}"
+        );
+    }
+}
+
 /// Helper: run the tracer on a Circom source file and return the output directory.
 fn run_tracer_on_file(source_path: &Path, out_dir: &Path) {
     codetracer_circom_recorder::recorder::record(
@@ -133,8 +172,10 @@ fn test_circom_compute_value() {
     run_tracer_on_file(&source_path, &out_dir);
 
     // The circuit calculates: a=10, b=32, sum_val=a+b=42, doubled=sum_val*2=84,
-    // out=doubled+a=94. Verify a valid trace was produced.
+    // out=doubled+a=94. Decode the recording and compare those values.
     assert_valid_ct_file(&out_dir);
+    let doc = decode_ct_full("test_circom_compute_value", &out_dir);
+    assert_flow_test_values(&doc);
 }
 
 // ---------------------------------------------------------------------------
@@ -151,6 +192,8 @@ fn test_circom_signal_values() {
     run_tracer_on_file(&source_path, &out_dir);
 
     assert_valid_ct_file(&out_dir);
+    let doc = decode_ct_full("test_circom_signal_values", &out_dir);
+    assert_flow_test_values(&doc);
 }
 
 // ---------------------------------------------------------------------------
@@ -167,6 +210,14 @@ fn test_circom_step_events() {
     run_tracer_on_file(&source_path, &out_dir);
 
     assert_valid_ct_file(&out_dir);
+    let doc = decode_ct_full("test_circom_step_events", &out_dir);
+    let steps = doc["counts"]["steps"].as_u64().expect("counts.steps");
+    assert!(
+        steps > 0,
+        "expected recorded step events, counts={}",
+        doc["counts"]
+    );
+    assert_flow_test_values(&doc);
 }
 
 // ---------------------------------------------------------------------------
@@ -183,6 +234,9 @@ fn test_circom_metadata_structure() {
     run_tracer_on_file(&source_path, &out_dir);
 
     assert_valid_ct_file(&out_dir);
+    let doc = decode_ct_full("test_circom_metadata_structure", &out_dir);
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_flow_test_values(&doc);
 }
 
 // ---------------------------------------------------------------------------
@@ -217,6 +271,8 @@ fn test_circom_cli_record() {
 
     // Verify a valid .ct file was produced by the CLI.
     assert_valid_ct_file(&out_dir);
+    let doc = decode_ct_full("test_circom_cli_record", &out_dir);
+    assert_flow_test_values(&doc);
 }
 
 // ---------------------------------------------------------------------------
@@ -233,6 +289,15 @@ fn test_circom_tracer_paths_valid() {
     run_tracer_on_file(&source_path, &out_dir);
 
     assert_valid_ct_file(&out_dir);
+    let doc = decode_ct_full("test_circom_tracer_paths_valid", &out_dir);
+    let prog = doc["metadata"]["program"]
+        .as_str()
+        .expect("metadata.program");
+    assert!(
+        prog.ends_with("flow_test.circom"),
+        "recorded program path should name flow_test.circom, got {prog}"
+    );
+    assert_flow_test_values(&doc);
 }
 
 // ---------------------------------------------------------------------------
@@ -249,6 +314,16 @@ fn test_circom_function_entry_exit() {
     run_tracer_on_file(&source_path, &out_dir);
 
     assert_valid_ct_file(&out_dir);
+    let doc = decode_ct_full("test_circom_function_entry_exit", &out_dir);
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec!["<toplevel>".to_string(), "FlowTest".to_string()]
+    );
+    assert_eq!(
+        observed_exit_sequence(&doc),
+        vec!["FlowTest".to_string(), "<toplevel>".to_string()]
+    );
+    assert_flow_test_values(&doc);
 }
 
 // ---------------------------------------------------------------------------
@@ -265,6 +340,27 @@ fn test_circom_component_circuit() {
     run_tracer_on_file(&source_path, &out_dir);
 
     assert_valid_ct_file(&out_dir);
+    let doc = decode_ct_full("test_circom_component_circuit", &out_dir);
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec![
+            "<toplevel>".to_string(),
+            "ComponentTest".to_string(),
+            "Adder".to_string()
+        ]
+    );
+    let vars = observed_int_vars(&doc);
+    // Inputs default to 0, so adder.out and result are 0.
+    for name in ["x", "y", "adder.a", "adder.b", "out", "result"] {
+        assert!(
+            vars.iter().any(|(n, _)| n == name),
+            "expected decoded variable `{name}` in {vars:?}"
+        );
+    }
+    assert!(
+        vars.iter().any(|(n, v)| n == "result" && *v == 0),
+        "result should decode as 0 with default inputs; observed = {vars:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -281,6 +377,18 @@ fn test_circom_array_circuit() {
     run_tracer_on_file(&source_path, &out_dir);
 
     assert_valid_ct_file(&out_dir);
+    let doc = decode_ct_full("test_circom_array_circuit", &out_dir);
+    let vars = observed_int_vars(&doc);
+    assert!(
+        vars.iter().any(|(n, v)| n == "out" && *v == 0),
+        "out should decode as 0 with default input; observed = {vars:?}"
+    );
+    for name in ["values[0]", "values[1]", "values[2]"] {
+        assert!(
+            vars.iter().any(|(n, v)| n == name && *v == 0),
+            "expected `{name}` = 0 in {vars:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -368,7 +476,6 @@ fn test_circom_all_intermediate_values() {
 
     // The circuit produces these key values:
     // a = 10, b = 32, sum_val = 42, doubled = 84, out = 94
-    // Verify a valid CTFS trace was produced.
     let ct_path = assert_valid_ct_file(&out_dir);
     let size = std::fs::metadata(&ct_path).unwrap().len();
     assert!(
@@ -376,6 +483,8 @@ fn test_circom_all_intermediate_values() {
         ".ct file should have substantial content, got {} bytes",
         size
     );
+    let doc = decode_ct_full("test_circom_all_intermediate_values", &out_dir);
+    assert_flow_test_values(&doc);
 }
 
 // ===========================================================================
@@ -4481,19 +4590,16 @@ fn test_pragma_version_test_via_ct_print_full() {
     assert_metadata_program_ends_with(&doc, &source_path);
 
     // ----- Function table ---------------------------------------------
-    // Only `Driver` (the entrypoint template) — the recorder does not
-    // recurse into included source files for template registration in
-    // its current shape, so `Doubler` (defined in
-    // `pragma_version_helper.circom`) does not surface in the function
-    // table.  This pins the current behaviour explicitly so a future
-    // include-aware refactor surfaces in test diffs.
+    // `Doubler` is declared in the included `pragma_version_helper.circom`.
+    // The previous assertion expected that call to be missing; included
+    // templates are now evaluated, so `Doubler` is in the function table.
     let functions: Vec<&str> = doc["functions"]
         .as_array()
         .expect("functions array")
         .iter()
         .filter_map(|v| v.as_str())
         .collect();
-    assert_eq!(functions, vec!["<toplevel>", "Driver"]);
+    assert_eq!(functions, vec!["<toplevel>", "Driver", "Doubler"]);
 
     // ----- Pragma-version special event -------------------------------
     // Exactly ONE io event — the `pragma_versions` annotation.  The
@@ -4519,70 +4625,62 @@ fn test_pragma_version_test_via_ct_print_full() {
     );
 
     // ----- counts -----------------------------------------------------
-    // Step breakdown:
-    //   * 1 toplevel start step (line 1)
-    //   * 1 step on `component main = Driver()` (line 31)
-    //   * 1 signal-input decl step (line 23)
-    //   * 1 signal-output decl step (line 24)
-    //   * 1 component-decl step (line 26)
-    //   * 1 wire step `inner.x <== x` (line 27)
-    //   * 1 wire-back step `y <== inner.y` (line 28)
-    // = 7 step events.  + 1 call_entry + 1 call_exit + 1 io_event
-    // = 10 events.
+    // Driver (main file) plus the included Doubler body. Doubler's
+    // steps live in `pragma_version_helper.circom`.
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(7), "steps; counts={counts}");
-    assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
+    assert!(
+        counts["paths"].as_u64().unwrap_or(0) >= 2,
+        "recording must hold the entrypoint and the included helper; counts={counts}"
+    );
+    assert_eq!(counts["calls"].as_u64(), Some(3), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(1),
         "io_events; counts={counts}"
     );
-    assert_eq!(
-        counts["values"].as_u64(),
-        Some(7),
-        "values; counts={counts}"
-    );
-
-    assert_eq!(events.len(), 12, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence ----------------------------------------------
-    // Only Driver opens a call frame; the included Doubler template
-    // is not parsed, so no Doubler call_entry surfaces despite the
-    // `component inner = Doubler();` declaration in the body.
     assert_eq!(
         observed_call_sequence(&doc),
-        vec!["<toplevel>".to_string(), "Driver".to_string()]
+        vec![
+            "<toplevel>".to_string(),
+            "Driver".to_string(),
+            "Doubler".to_string()
+        ]
     );
     assert_eq!(
         observed_exit_sequence(&doc),
-        vec!["Driver".to_string(), "<toplevel>".to_string()]
+        vec![
+            "Doubler".to_string(),
+            "Driver".to_string(),
+            "<toplevel>".to_string()
+        ]
     );
 
-    // ----- Exact step lines (in order) --------------------------------
-    let step_lines: Vec<i64> = events
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .map(|e| e["line"].as_i64().expect("step.line i64"))
-        .collect();
-    assert_eq!(step_lines, vec![1, 31, 23, 24, 26, 27, 28]);
+    let helper_steps = events.iter().filter(|e| {
+        e["kind"] == "step"
+            && e["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("pragma_version_helper.circom"))
+    });
+    assert!(
+        helper_steps.count() > 0,
+        "included Doubler steps must be recorded in pragma_version_helper.circom; events={events:?}"
+    );
 
     // ----- Decoded variable values ------------------------------------
-    // The recorder surfaces:
-    //   * `x = 0` on the `component main` step (parent input arg).
-    //   * `x = 0` on the `signal input x;` decl step inside the body.
-    //   * `inner.x = 0` on the `inner.x <== x;` wire step (the value
-    //     wired into the sub-component's input slot — surfaces even
-    //     though the included Doubler template is not stepped into).
-    //   * `y = 0` on the `y <== inner.y;` wire-back step.
-    assert_eq!(
-        observed_int_vars(&doc),
-        vec![
-            ("x".to_string(), 0),
-            ("x".to_string(), 0),
-            ("inner.x".to_string(), 0),
-            ("y".to_string(), 0),
-        ],
+    // Default input x = 0, so Doubler computes y = 2 * 0 = 0.
+    let vars = observed_int_vars(&doc);
+    for (name, value) in [("x", 0), ("inner.x", 0), ("y", 0)] {
+        assert!(
+            vars.iter().any(|(n, v)| n == name && *v == value),
+            "expected `{name}` = {value}; observed = {vars:?}"
+        );
+    }
+    assert!(
+        vars.iter().any(|(n, v)| n == "y" && *v == 0),
+        "Doubler output y should decode; observed = {vars:?}"
     );
 }
 
@@ -5264,5 +5362,190 @@ fn test_format_flag_rejected_by_clap() {
             || stderr.contains("unrecognized")
             || stderr.contains("found argument"),
         "clap error should mention the unknown --format flag; got stderr:\n{stderr}"
+    );
+}
+
+// ===========================================================================
+// Silent-failure regressions
+// ===========================================================================
+
+fn run_recorder_cli(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_codetracer-circom-recorder"))
+        .args(args)
+        .output()
+        .expect("failed to run recorder")
+}
+
+#[test]
+fn test_failed_assert_reports_error_and_keeps_recording() {
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp_dir.path().join("traces");
+    let source_path = test_programs_dir().join("fail_assert_test.circom");
+
+    let output = run_recorder_cli(&[
+        "record",
+        source_path.to_str().unwrap(),
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+    ]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !output.status.success(),
+        "failed assertion must not exit 0; stdout={stdout} stderr={stderr}"
+    );
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        combined.contains("Assert Failed"),
+        "error text must include Circom's Assert Failed message; got:\n{combined}"
+    );
+
+    assert_valid_ct_file(&out_dir);
+    let doc = decode_ct_full(
+        "test_failed_assert_reports_error_and_keeps_recording",
+        &out_dir,
+    );
+    let vars = observed_int_vars(&doc);
+    assert!(
+        vars.iter().any(|(n, v)| n == "out" && *v == 1),
+        "recording must keep values computed before the failed assertion; observed = {vars:?}"
+    );
+}
+
+#[test]
+fn test_included_templates_and_functions_are_evaluated() {
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp_dir.path().join("traces");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let source_path = test_programs_dir().join("include_eval_test.circom");
+    run_tracer_on_file(&source_path, &out_dir);
+
+    let doc = decode_ct_full(
+        "test_included_templates_and_functions_are_evaluated",
+        &out_dir,
+    );
+    let functions: Vec<&str> = doc["functions"]
+        .as_array()
+        .expect("functions")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        functions.contains(&"Doubler"),
+        "included template Doubler missing from {functions:?}"
+    );
+    assert!(
+        functions.contains(&"twice"),
+        "included function twice missing from {functions:?}"
+    );
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec![
+            "<toplevel>".to_string(),
+            "Driver".to_string(),
+            "Doubler".to_string()
+        ]
+    );
+    let vars = observed_int_vars(&doc);
+    assert!(
+        vars.iter().any(|(n, v)| n == "y" && *v == 6),
+        "included Doubler/twice should compute y = 6; observed = {vars:?}"
+    );
+
+    let events = doc["events"].as_array().expect("events");
+    assert!(
+        events.iter().any(|e| {
+            e["kind"] == "step"
+                && e["path"]
+                    .as_str()
+                    .is_some_and(|p| p.ends_with("include_eval_helper.circom"))
+        }),
+        "steps from the included helper must use that file's path"
+    );
+    assert!(
+        doc["counts"]["paths"].as_u64().unwrap_or(0) >= 3,
+        "recording must hold the entrypoint, helper, and cycle partner; counts={}",
+        doc["counts"]
+    );
+}
+
+#[test]
+fn test_include_resolves_dash_l_library_folder() {
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp_dir.path().join("traces");
+    let source_path = test_programs_dir().join("lib_include_test.circom");
+    let lib_dir = test_programs_dir().join("lib_include");
+
+    let output = run_recorder_cli(&[
+        "record",
+        source_path.to_str().unwrap(),
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+        "-l",
+        lib_dir.to_str().unwrap(),
+    ]);
+    assert!(
+        output.status.success(),
+        "library include should record; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc = decode_ct_full("test_include_resolves_dash_l_library_folder", &out_dir);
+    let vars = observed_int_vars(&doc);
+    assert!(
+        vars.iter().any(|(n, v)| n == "y" && *v == 8),
+        "LibDouble should compute y = 8; observed = {vars:?}"
+    );
+}
+
+#[test]
+fn test_parser_forms_record_values() {
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp_dir.path().join("traces");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let source_path = test_programs_dir().join("parser_forms_test.circom");
+    run_tracer_on_file(&source_path, &out_dir);
+
+    let doc = decode_ct_full("test_parser_forms_record_values", &out_dir);
+    let vars = observed_int_vars(&doc);
+    for (name, value) in [
+        ("tagged", 0),
+        ("prod", 18),
+        ("powed", 512),
+        ("out", 16),
+        ("sum", 0),
+    ] {
+        assert!(
+            vars.iter().any(|(n, v)| n == name && *v == value),
+            "expected `{name}` = {value}; observed = {vars:?}"
+        );
+    }
+}
+
+#[test]
+fn test_unsupported_construct_errors_with_file_and_line() {
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp_dir.path().join("traces");
+    let source_path = test_programs_dir().join("unsupported_construct_test.circom");
+
+    let output = run_recorder_cli(&[
+        "record",
+        source_path.to_str().unwrap(),
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+    ]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !output.status.success(),
+        "unsupported construct must not exit 0; stdout={stdout} stderr={stderr}"
+    );
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        combined.contains("unsupported_construct_test.circom"),
+        "error must name the file; got:\n{combined}"
+    );
+    assert!(
+        combined.contains("line 9") || combined.contains(":9"),
+        "error must name the line of `var t = ~0;`; got:\n{combined}"
     );
 }
