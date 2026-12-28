@@ -145,6 +145,7 @@ pub enum BinOp {
     Mul,
     Div,
     Mod,
+    Pow,
     Lt,
     Le,
     Gt,
@@ -256,6 +257,9 @@ pub enum Stmt {
 #[derive(Debug, Clone)]
 pub struct Template {
     pub name: String,
+    /// File that declares this template. Empty when the parser was
+    /// given source text without a path.
+    pub file: std::path::PathBuf,
     /// 1-based source line of the `template` keyword.
     pub line: u32,
     /// Numeric / generic parameters declared in the template's header
@@ -282,6 +286,8 @@ pub struct Template {
 #[derive(Debug, Clone)]
 pub struct Function {
     pub name: String,
+    /// File that declares this function.
+    pub file: std::path::PathBuf,
     /// 1-based source line of the `function` keyword.
     pub line: u32,
     /// Formal parameters bound at call sites.
@@ -300,6 +306,8 @@ pub struct Function {
 #[derive(Debug, Clone)]
 pub struct Bus {
     pub name: String,
+    /// File that declares this bus.
+    pub file: std::path::PathBuf,
     /// 1-based source line of the `bus` keyword.
     pub line: u32,
     /// Field names declared inside the bus body, in source order.
@@ -316,6 +324,7 @@ pub struct Bus {
 pub enum Tok {
     Ident(String),
     Int(String), // Lexed as string so we can preserve large literals; we parse to i64 lazily.
+    Str(String),
     Punct(String),
     Eof,
 }
@@ -362,6 +371,32 @@ fn tokenize(src: &str) -> Vec<LexedTok> {
             i = (i + 2).min(bytes.len());
             continue;
         }
+        // String literal, used by `log("...")` and similar.
+        if b == b'"' {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\n' {
+                    line += 1;
+                }
+                i += 1;
+            }
+            let text = std::str::from_utf8(&bytes[start..i.min(bytes.len())])
+                .unwrap_or("")
+                .to_string();
+            if i < bytes.len() {
+                i += 1;
+            }
+            out.push(LexedTok {
+                tok: Tok::Str(text),
+                line,
+            });
+            continue;
+        }
         // Identifier
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
@@ -397,7 +432,10 @@ fn tokenize(src: &str) -> Vec<LexedTok> {
         } else {
             ""
         };
-        if matches!(three, "<==" | "===" | "<--" | "==>" | "-->" | ">>=" | "<<=") {
+        if matches!(
+            three,
+            "<==" | "===" | "<--" | "==>" | "-->" | ">>=" | "<<=" | "**="
+        ) {
             out.push(LexedTok {
                 tok: Tok::Punct(three.to_string()),
                 line,
@@ -420,6 +458,7 @@ fn tokenize(src: &str) -> Vec<LexedTok> {
                 | "-="
                 | "*="
                 | "/="
+                | "**"
         ) {
             out.push(LexedTok {
                 tok: Tok::Punct(two.to_string()),
@@ -449,11 +488,20 @@ fn tokenize(src: &str) -> Vec<LexedTok> {
 struct Parser {
     toks: Vec<LexedTok>,
     pos: usize,
+    file: String,
 }
 
 impl Parser {
-    fn new(toks: Vec<LexedTok>) -> Self {
-        Self { toks, pos: 0 }
+    fn with_file(toks: Vec<LexedTok>, file: String) -> Self {
+        Self { toks, pos: 0, file }
+    }
+
+    fn err_here(&self, message: impl AsRef<str>) -> String {
+        if self.file.is_empty() {
+            format!("{} at line {}", message.as_ref(), self.peek_line())
+        } else {
+            format!("{}:{}: {}", self.file, self.peek_line(), message.as_ref())
+        }
     }
 
     fn peek(&self) -> &Tok {
@@ -486,12 +534,7 @@ impl Parser {
         if self.eat_punct(s) {
             Ok(())
         } else {
-            Err(format!(
-                "expected `{}` at line {}, got {:?}",
-                s,
-                self.peek_line(),
-                self.peek()
-            ))
+            Err(self.err_here(format!("expected `{}`, got {:?}", s, self.peek())))
         }
     }
     fn eat_ident(&mut self, name: &str) -> bool {
@@ -504,15 +547,11 @@ impl Parser {
         false
     }
     fn expect_ident(&mut self) -> Result<String, String> {
-        let line = self.peek_line();
         if let Tok::Ident(s) = self.peek().clone() {
             self.bump();
             Ok(s)
         } else {
-            Err(format!(
-                "expected identifier at line {line}, got {:?}",
-                self.peek()
-            ))
+            Err(self.err_here(format!("expected identifier, got {:?}", self.peek())))
         }
     }
 
@@ -661,7 +700,7 @@ impl Parser {
         Ok(lhs)
     }
     fn parse_mul(&mut self) -> Result<Expr, String> {
-        let mut lhs = self.parse_unary()?;
+        let mut lhs = self.parse_pow()?;
         while let Tok::Punct(p) = self.peek() {
             let op = match p.as_str() {
                 "*" => BinOp::Mul,
@@ -670,10 +709,22 @@ impl Parser {
                 _ => break,
             };
             self.bump();
-            let rhs = self.parse_unary()?;
+            let rhs = self.parse_pow()?;
             lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
         }
         Ok(lhs)
+    }
+    /// `**` binds stronger than `*` and associates to the right:
+    /// `2 * 3 ** 2` is `2 * (3 ** 2)`, and `2 ** 3 ** 2` is `2 ** (3 ** 2)`.
+    fn parse_pow(&mut self) -> Result<Expr, String> {
+        let lhs = self.parse_unary()?;
+        if matches!(self.peek(), Tok::Punct(p) if p == "**") {
+            self.bump();
+            let rhs = self.parse_pow()?;
+            Ok(Expr::Binary(BinOp::Pow, Box::new(lhs), Box::new(rhs)))
+        } else {
+            Ok(lhs)
+        }
     }
     fn parse_unary(&mut self) -> Result<Expr, String> {
         if let Tok::Punct(p) = self.peek().clone() {
@@ -738,17 +789,17 @@ impl Parser {
                 }
                 Ok(Expr::Ident(name))
             }
+            Tok::Str(_) => {
+                self.bump();
+                Ok(Expr::Int(0))
+            }
             Tok::Punct(p) if p == "(" => {
                 self.bump();
                 let e = self.parse_expr()?;
                 self.expect_punct(")")?;
                 Ok(Expr::Paren(Box::new(e)))
             }
-            t => Err(format!(
-                "unexpected token {:?} at line {}",
-                t,
-                self.peek_line()
-            )),
+            t => Err(self.err_here(format!("unexpected token {:?}", t))),
         }
     }
 
@@ -759,9 +810,99 @@ impl Parser {
         let mut stmts = Vec::new();
         while !matches!(self.peek(), Tok::Punct(p) if p == "}") && !matches!(self.peek(), Tok::Eof)
         {
-            stmts.push(self.parse_stmt()?);
+            stmts.extend(self.parse_stmt_list()?);
         }
         self.expect_punct("}")?;
+        Ok(stmts)
+    }
+
+    fn parse_stmt_list(&mut self) -> Result<Vec<Stmt>, String> {
+        if matches!(self.peek(), Tok::Ident(s) if s == "signal") {
+            return self.parse_signal_decls();
+        }
+        if matches!(self.peek(), Tok::Ident(s) if s == "var") {
+            return self.parse_var_decls();
+        }
+        Ok(vec![self.parse_stmt()?])
+    }
+
+    fn parse_var_decls(&mut self) -> Result<Vec<Stmt>, String> {
+        let line = self.peek_line();
+        self.expect_ident()?; // var
+        let mut stmts = Vec::new();
+        loop {
+            let name = self.expect_ident()?;
+            let init = if self.eat_punct("=") {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            stmts.push(Stmt::VarDecl { line, name, init });
+            if !self.eat_punct(",") {
+                break;
+            }
+        }
+        self.eat_punct(";");
+        Ok(stmts)
+    }
+
+    fn parse_signal_decls(&mut self) -> Result<Vec<Stmt>, String> {
+        let line = self.peek_line();
+        self.bump(); // signal
+        let kind = if self.eat_ident("input") {
+            SignalKind::Input
+        } else if self.eat_ident("output") {
+            SignalKind::Output
+        } else {
+            SignalKind::Intermediate
+        };
+        // Optional Circom 2.1+ signal tag block:
+        // `signal input {tag} a;` or `signal output {tag} x <== ...;`.
+        if self.eat_punct("{") {
+            while !matches!(self.peek(), Tok::Punct(p) if p == "}")
+                && !matches!(self.peek(), Tok::Eof)
+            {
+                self.bump();
+            }
+            self.eat_punct("}");
+        }
+        let mut stmts = Vec::new();
+        loop {
+            let name = self.expect_ident()?;
+            let mut dims = Vec::new();
+            while self.eat_punct("[") {
+                dims.push(self.parse_expr()?);
+                self.expect_punct("]")?;
+            }
+            stmts.push(Stmt::SignalDecl {
+                line,
+                name: name.clone(),
+                kind: kind.clone(),
+                dims,
+            });
+            let assign_op = if self.eat_punct("<==") {
+                Some(AssignOp::SignalAssignConstrain)
+            } else if self.eat_punct("<--") {
+                Some(AssignOp::SignalAssign)
+            } else if self.eat_punct("=") {
+                Some(AssignOp::VarAssign)
+            } else {
+                None
+            };
+            if let Some(op) = assign_op {
+                let rhs = self.parse_expr()?;
+                stmts.push(Stmt::Assign {
+                    line,
+                    op,
+                    lhs: Expr::Ident(name),
+                    rhs,
+                });
+            }
+            if !self.eat_punct(",") {
+                break;
+            }
+        }
+        self.eat_punct(";");
         Ok(stmts)
     }
 
@@ -951,6 +1092,26 @@ impl Parser {
                 body,
             });
         }
+        // `log(...)` is a witness-generation debug directive. The WASM
+        // calculator emits the text; the evaluator only needs to accept
+        // the statement so the surrounding template still parses.
+        if self.eat_ident("log") {
+            self.expect_punct("(")?;
+            if !matches!(self.peek(), Tok::Punct(p) if p == ")") {
+                loop {
+                    let _ = self.parse_expr()?;
+                    if !self.eat_punct(",") {
+                        break;
+                    }
+                }
+            }
+            self.expect_punct(")")?;
+            self.eat_punct(";");
+            return Ok(Stmt::ExprStmt {
+                line,
+                expr: Expr::Int(0),
+            });
+        }
         // return (rare in template bodies but supported in function defs)
         if self.eat_ident("return") {
             let value = if !matches!(self.peek(), Tok::Punct(p) if p == ";") {
@@ -1137,6 +1298,7 @@ impl Parser {
         let body = self.parse_block()?;
         Ok(Function {
             name,
+            file: std::path::PathBuf::from(&self.file),
             line,
             params,
             body,
@@ -1193,6 +1355,7 @@ impl Parser {
             .collect();
         Ok(Template {
             name,
+            file: std::path::PathBuf::from(&self.file),
             line,
             generic_params,
             body,
@@ -1214,7 +1377,7 @@ pub fn parse_templates(src: &str) -> Vec<Template> {
 /// the recorder's function table and resolve `Expr::Call(f, args)`
 /// references inside template / function bodies.
 pub fn parse_program(src: &str) -> (Vec<Template>, Vec<Function>) {
-    let (templates, functions, _) = parse_program_with_buses(src);
+    let (templates, functions, _) = parse_program_with_buses(src).unwrap_or_else(|e| panic!("{e}"));
     (templates, functions)
 }
 
@@ -1222,9 +1385,17 @@ pub fn parse_program(src: &str) -> (Vec<Template>, Vec<Function>) {
 /// (Circom 2.2+ composite types).  Kept as a separate entry point so
 /// the existing `parse_program` callers don't have to thread the
 /// (currently empty for ~99% of fixtures) bus list through.
-pub fn parse_program_with_buses(src: &str) -> (Vec<Template>, Vec<Function>, Vec<Bus>) {
+pub type ParsedProgram = (Vec<Template>, Vec<Function>, Vec<Bus>);
+
+pub fn parse_program_with_buses(src: &str) -> Result<ParsedProgram, String> {
+    parse_program_in_file(src, "")
+}
+
+/// Parse one source file, tagging every definition with `file` and
+/// reporting parse errors as `file:line: message`.
+pub fn parse_program_in_file(src: &str, file: &str) -> Result<ParsedProgram, String> {
     let toks = tokenize(src);
-    let mut parser = Parser::new(toks);
+    let mut parser = Parser::with_file(toks, file.to_string());
     let mut templates = Vec::new();
     let mut functions = Vec::new();
     let mut buses = Vec::new();
@@ -1308,6 +1479,7 @@ pub fn parse_program_with_buses(src: &str) -> (Vec<Template>, Vec<Function>, Vec
                 }
                 buses.push(Bus {
                     name: bus_name,
+                    file: std::path::PathBuf::from(&parser.file),
                     line,
                     fields,
                 });
@@ -1331,39 +1503,11 @@ pub fn parse_program_with_buses(src: &str) -> (Vec<Template>, Vec<Function>, Vec
             }
             Tok::Ident(name) if name == "template" => {
                 parser.bump();
-                match parser.parse_template() {
-                    Ok(t) => templates.push(t),
-                    Err(e) => {
-                        eprintln!("circom evaluator: template parse error: {e}");
-                        // skip to next `template` keyword to continue
-                        while !matches!(parser.peek(), Tok::Eof) {
-                            if let Tok::Ident(n) = parser.peek() {
-                                if n == "template" || n == "function" || n == "component" {
-                                    break;
-                                }
-                            }
-                            parser.bump();
-                        }
-                    }
-                }
+                templates.push(parser.parse_template()?);
             }
             Tok::Ident(name) if name == "function" => {
                 parser.bump();
-                match parser.parse_function() {
-                    Ok(f) => functions.push(f),
-                    Err(e) => {
-                        eprintln!("circom evaluator: function parse error: {e}");
-                        // skip to next top-level keyword to continue
-                        while !matches!(parser.peek(), Tok::Eof) {
-                            if let Tok::Ident(n) = parser.peek() {
-                                if n == "template" || n == "function" || n == "component" {
-                                    break;
-                                }
-                            }
-                            parser.bump();
-                        }
-                    }
-                }
+                functions.push(parser.parse_function()?);
             }
             Tok::Ident(name) if name == "component" => {
                 // Top-level `component main = ...` — eat to `;`.
@@ -1374,12 +1518,12 @@ pub fn parse_program_with_buses(src: &str) -> (Vec<Template>, Vec<Function>, Vec
                 }
                 parser.eat_punct(";");
             }
-            _ => {
-                parser.bump();
+            other => {
+                return Err(parser.err_here(format!("unexpected token {:?}", other)));
             }
         }
     }
-    (templates, functions, buses)
+    Ok((templates, functions, buses))
 }
 
 // ---------------------------------------------------------------------------
@@ -2722,6 +2866,13 @@ fn eval_expr_with_fns(
                         0
                     } else {
                         lv % rv
+                    }
+                }
+                BinOp::Pow => {
+                    if rv < 0 {
+                        0
+                    } else {
+                        lv.wrapping_pow(rv as u32)
                     }
                 }
                 BinOp::Lt => (lv < rv) as i64,
