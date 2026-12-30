@@ -4,7 +4,7 @@
 //! generated WASM witness calculator via Wasmtime, extracts signal values
 //! from the witness, and emits CodeTracer trace events.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
 
@@ -21,7 +21,7 @@ use wasmtime::{Caller, Engine, Func, Linker, Module, Store, Val};
 
 use crate::cpp_witness;
 use crate::evaluator::{
-    self as eval_mod, Bus as EBus, Component, EvalContext, EvalEvent, EvalEventKind,
+    self as eval_mod, Bus as EBus, Component, EvalContext, EvalEvent, EvalEventKind, EvalResult,
     Function as EFunction, MainComponent, Stop, Template as ETemplate, Value,
 };
 use crate::field::Field;
@@ -57,7 +57,6 @@ struct SymbolEntry {
     /// Signal name without the "main." prefix (e.g. "a", "out").
     name: String,
     /// Full qualified name (e.g. "main.a").
-    #[allow(dead_code)]
     full_name: String,
 }
 
@@ -1099,7 +1098,7 @@ impl CircomTracer {
         if !calculated {
             eprintln!(
                 "Warning: the main component has no inputs, and Circom's witness calculator \
-                 did not run it"
+                 did not run it; the recorded values are not checked against a witness"
             );
         }
 
@@ -1110,6 +1109,9 @@ impl CircomTracer {
         let gave_up = matches!(result.stop, Some(Stop::Error(_)));
         if calculated && !gave_up {
             if let Some(problem) = stop_mismatch(result.stop.as_ref(), calculation) {
+                return Err(eyre!(problem));
+            }
+            if let Some(problem) = value_mismatch(&result, symbols, &calculation.witness) {
                 return Err(eyre!(problem));
             }
         }
@@ -1432,6 +1434,71 @@ fn compile_circuit(
     let stderr = String::from_utf8_lossy(&output.stderr);
     Err(format!(
         "circom compilation failed:\nstdout: {stdout}\nstderr: {stderr}"
+    ))
+}
+
+/// Compare the evaluator's signal values with the witness, signal by signal.
+/// Returns the first few differences.
+fn value_mismatch(
+    result: &EvalResult,
+    symbols: &[SymbolEntry],
+    witness: &[BigUint],
+) -> Option<String> {
+    if witness.is_empty() {
+        // The C++ calculator leaves no witness after a failed assertion.
+        return None;
+    }
+    let expected: HashMap<&str, &BigUint> = symbols
+        .iter()
+        .filter_map(|sym| Some((sym.full_name.as_str(), witness.get(sym.witness_index)?)))
+        .collect();
+    let mut problems = Vec::new();
+    let mut assigned = HashSet::new();
+    for signal in &result.assigned {
+        assigned.insert(signal.name.as_str());
+        match expected.get(signal.name.as_str()) {
+            Some(value) if **value == signal.value => {}
+            Some(value) => problems.push(format!(
+                "`{}` (line {}): the recorder computed {}, Circom {value}",
+                signal.name, signal.line, signal.value
+            )),
+            None => problems.push(format!(
+                "`{}` (line {}): Circom has no such signal",
+                signal.name, signal.line
+            )),
+        }
+    }
+    // The other direction: a signal Circom assigned and the recorder did not.
+    // The compiler makes up the names of anonymous components, so signals
+    // below an unknown component are skipped when there are any.
+    let paths: HashSet<&str> = result
+        .components
+        .iter()
+        .filter_map(|c| c.path.as_deref())
+        .collect();
+    let has_anonymous = result.components.iter().any(|c| c.path.is_none());
+    for (name, value) in &expected {
+        let known = name
+            .rsplit_once('.')
+            .is_some_and(|(p, _)| paths.contains(p));
+        if **value != BigUint::ZERO && !assigned.contains(name) && (known || !has_anonymous) {
+            problems.push(format!(
+                "`{name}`: Circom computed {value}, the recorder nothing"
+            ));
+        }
+    }
+    if problems.is_empty() {
+        return None;
+    }
+    problems.sort();
+    let more = problems.len().saturating_sub(5);
+    problems.truncate(5);
+    if more > 0 {
+        problems.push(format!("and {more} more"));
+    }
+    Some(format!(
+        "the recorder's signal values differ from Circom's witness, so none are recorded:\n{}",
+        problems.join("\n")
     ))
 }
 
@@ -2168,6 +2235,7 @@ fn find_main_public_signals(source: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::evaluator::AssignedSignal;
 
     #[test]
     fn test_fnv_hash_consistency() {
@@ -2193,6 +2261,52 @@ mod tests {
         let arr = to_array32_le(&large, 8);
         let roundtrip = from_array32_le(&arr);
         assert_eq!(large, roundtrip);
+    }
+
+    #[test]
+    fn test_value_mismatch_names_the_signal() {
+        let symbols = vec![
+            SymbolEntry {
+                witness_index: 1,
+                name: "a".to_string(),
+                full_name: "main.a".to_string(),
+            },
+            SymbolEntry {
+                witness_index: 2,
+                name: "b".to_string(),
+                full_name: "main.b".to_string(),
+            },
+        ];
+        let assigned = |name: &str, value: u8| AssignedSignal {
+            name: name.to_string(),
+            value: value.into(),
+            line: 3,
+        };
+        let check = |assigned: Vec<AssignedSignal>| {
+            let result = EvalResult {
+                events: Vec::new(),
+                outputs: HashMap::new(),
+                components: Vec::new(),
+                assigned,
+                stop: None,
+            };
+            let witness = [1u8, 5, 6].map(BigUint::from);
+            value_mismatch(&result, &symbols, &witness)
+        };
+        assert_eq!(
+            check(vec![assigned("main.a", 5), assigned("main.b", 6)]),
+            None
+        );
+        let wrong = check(vec![assigned("main.a", 5), assigned("main.b", 7)]).unwrap();
+        assert!(
+            wrong.contains("`main.b` (line 3): the recorder computed 7, Circom 6"),
+            "{wrong}"
+        );
+        let missing = check(vec![assigned("main.a", 5)]).unwrap();
+        assert!(
+            missing.contains("`main.b`: Circom computed 6, the recorder nothing"),
+            "{missing}"
+        );
     }
 
     #[test]

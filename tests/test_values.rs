@@ -259,3 +259,52 @@ fn components_in_loops_and_anonymous_components_match_circom() {
         ],
     );
 }
+
+/// The recorder evaluates the source itself. When its result differs from
+/// Circom's, it must not write the values. The compiler here is a script that
+/// compiles a slightly different circuit.
+#[cfg(unix)]
+#[test]
+fn values_that_differ_from_the_witness_are_refused() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("sum.circom");
+    let text = "pragma circom 2.0.0;\n\
+                template Sum() {\n\
+                signal input a;\n\
+                signal output out;\n\
+                out <== a + 3;\n\
+                }\n\
+                component main = Sum();\n";
+    std::fs::write(&source, text).unwrap();
+    let other = dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("sum.circom"), text.replace("a + 3", "a + 4")).unwrap();
+
+    let circom = std::env::var("CIRCOM_BIN").unwrap_or_else(|_| "circom".to_string());
+    let script = dir.path().join("circom.sh");
+    let command = format!(
+        "#!/bin/sh\nshift\nexec {circom} {}/sum.circom \"$@\"\n",
+        other.display()
+    );
+    std::fs::write(&script, command).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out_dir = dir.path().join("out");
+    let output = Command::new(env!("CARGO_BIN_EXE_codetracer-circom-recorder"))
+        .arg("record")
+        .arg(&source)
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .env("CIRCOM_BIN", &script)
+        .output()
+        .expect("run the recorder");
+    let error = stderr(&output);
+    assert!(!output.status.success(), "{error}");
+    assert!(
+        error.contains("`main.out` (line 5): the recorder computed 3, Circom 4"),
+        "{error}"
+    );
+    assert!(recorded_values(&decode(&out_dir), &[]).is_empty());
+}
