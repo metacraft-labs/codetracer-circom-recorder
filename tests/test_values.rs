@@ -569,3 +569,43 @@ fn a_failed_assertion_in_a_function_is_recorded() {
         assert_eq!(last["line"], 14, "the line of the call");
     }
 }
+
+#[test]
+fn includes_are_read_as_circom_reads_them() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, add) in [("One", 1), ("Two", 2), ("Three", 3)] {
+        let text = format!(
+            "pragma circom 2.0.0;\ntemplate {name}() {{\nsignal input in;\n\
+            signal output out;\nout <== in + {add};\n}}\n"
+        );
+        std::fs::write(dir.path().join(format!("{name}.circom")), text).unwrap();
+    }
+    let source = dir.path().join("main.circom");
+    let text = "pragma circom 2.0.0;\n\
+                /*\n\
+                include \"missing.circom\";\n\
+                */\n\
+                // include \"missing.circom\";\n\
+                include\t\"One.circom\";\n\
+                include \"Two.circom\"; include /* no */ \"Three.circom\";\n\
+                template M() {\n\
+                signal input a;\n\
+                signal output o;\n\
+                component one = One();\n\
+                component two = Two();\n\
+                component three = Three();\n\
+                one.in <== a;\n\
+                two.in <== one.out;\n\
+                three.in <== two.out;\n\
+                o <== three.out;\n\
+                log(\"include \", o);\n\
+                }\n\
+                component main = M();\n";
+    std::fs::write(&source, text).unwrap();
+    assert_values_match_circom(
+        &source,
+        r#"{ "a": 0 }"#,
+        &[],
+        &["main", "main.one", "main.two", "main.three"],
+    );
+}

@@ -72,23 +72,53 @@ fn resolve_include(name: &str, including_dir: &Path, libs: &[PathBuf]) -> Option
     None
 }
 
-/// Collect every top-level `include "<path>";` argument in source order.
+/// Every `include "<path>"` in source order, on any part of a line. Comments
+/// and strings are skipped as Circom does: a string has no escapes.
 pub fn find_includes(source: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for line_text in source.lines() {
-        let trimmed = line_text.trim();
-        let Some(after_include) = trimmed.strip_prefix("include ") else {
-            continue;
-        };
-        let after_include = after_include.trim_start();
-        let s = after_include.trim_start_matches('"');
-        let Some(end) = s.find('"') else {
-            continue;
-        };
-        let path = s[..end].to_string();
-        if !path.is_empty() {
-            out.push(path);
+    let mut rest = source;
+    let mut after_include = false;
+    while let Some(c) = rest.chars().next() {
+        if c.is_whitespace() {
+            rest = &rest[c.len_utf8()..];
+        } else if rest.starts_with("//") {
+            rest = rest.find('\n').map_or("", |end| &rest[end..]);
+        } else if rest.starts_with("/*") {
+            let end = rest[2..].find("*/");
+            rest = end.map_or("", |end| &rest[2 + end + 2..]);
+        } else if c == '"' {
+            let Some(end) = rest[1..].find('"') else {
+                break;
+            };
+            if after_include {
+                out.push(rest[1..1 + end].to_string());
+            }
+            after_include = false;
+            rest = &rest[1 + end + 1..];
+        } else {
+            let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+            let end = rest.find(|c| !is_word(c)).unwrap_or(rest.len());
+            after_include = &rest[..end] == "include";
+            rest = &rest[end.max(c.len_utf8())..];
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn includes_are_found_anywhere_on_a_line() {
+        let source = "include\t\"a\"; include \"b\";include/* x */\n\"c\";include\"d\";";
+        assert_eq!(find_includes(source), ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn comments_strings_and_longer_words_are_no_includes() {
+        let source = "/* include \"a\"; */ // include \"b\";\n\
+                    log(\"include \", \"back\\\"); my_include \"c\"; include x \"d\"; /*";
+        assert_eq!(find_includes(source), Vec::<String>::new());
+    }
 }

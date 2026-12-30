@@ -2093,7 +2093,7 @@ fn find_pragma_versions(source_path: &Path, source: &str) -> Vec<(String, String
         out.push((entry_name, v));
     }
     let parent = source_path.parent();
-    for inc in find_includes(source) {
+    for inc in includes::find_includes(source) {
         let Some(dir) = parent else {
             continue;
         };
@@ -2134,29 +2134,6 @@ fn parse_pragma_circom_version(source: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// Collect every top-level `include "<path>";` directive's path
-/// argument in source order.  Returns the raw quoted-string contents
-/// (stripped of the surrounding quotes).
-fn find_includes(source: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line_text in source.lines() {
-        let trimmed = line_text.trim();
-        let Some(after_include) = trimmed.strip_prefix("include ") else {
-            continue;
-        };
-        let after_include = after_include.trim_start();
-        let s = after_include.trim_start_matches('"');
-        let Some(end) = s.find('"') else {
-            continue;
-        };
-        let path = s[..end].to_string();
-        if !path.is_empty() {
-            out.push(path);
-        }
-    }
-    out
 }
 
 /// Find every anonymous-component invocation in the source — Circom
