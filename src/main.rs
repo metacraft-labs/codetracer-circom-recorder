@@ -123,6 +123,12 @@ struct RecordArgs {
     /// gcc/make in the dev shell.
     #[arg(short = 'b', long, default_value = "wasm")]
     backend: WitnessBackend,
+
+    /// Directory added to the Circom include search path, as `circom -l`.
+    /// Repeat the flag for more than one folder. A relative include is
+    /// resolved against the including file first, then these folders.
+    #[arg(short = 'l', long = "link")]
+    link: Vec<PathBuf>,
 }
 
 // ---------------------------------------------------------------------------
@@ -207,7 +213,15 @@ fn record(args: RecordArgs) -> Result<()> {
         .with_context(|| format!("cannot create output dir: {}", out_dir.display()))?;
 
     // 3. Run the recorder (CTFS only)
-    codetracer_circom_recorder::recorder::record(&source_path, &out_dir, use_cpp)?;
+    let libs: Vec<PathBuf> = args
+        .link
+        .iter()
+        .map(|p| {
+            std::fs::canonicalize(p)
+                .with_context(|| format!("include library not found: {}", p.display()))
+        })
+        .collect::<Result<_>>()?;
+    codetracer_circom_recorder::recorder::record_with_libs(&source_path, &out_dir, use_cpp, &libs)?;
 
     eprintln!("Trace files written to {}", out_dir.display());
 

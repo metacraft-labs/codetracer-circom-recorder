@@ -10,7 +10,7 @@
 //! (from `codetracer-trace-format-nim`) for human-readable conversion of
 //! the produced bundle.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use eyre::{Context, Result};
 
@@ -22,12 +22,19 @@ use crate::tracer::CircomTracer;
 /// and assignments, evaluates them, captures the trace, and writes a CTFS
 /// bundle to `out_dir`.
 pub fn record(source_path: &Path, out_dir: &Path, use_cpp: bool) -> Result<()> {
+    record_with_libs(source_path, out_dir, use_cpp, &[])
+}
+
+/// Like [`record`], with Circom `-l` library folders used both when
+/// compiling and when resolving `include`s.
+pub fn record_with_libs(
+    source_path: &Path,
+    out_dir: &Path,
+    use_cpp: bool,
+    libs: &[PathBuf],
+) -> Result<()> {
     let source_code = std::fs::read_to_string(source_path)
         .with_context(|| format!("failed to read source file: {}", source_path.display()))?;
 
-    if use_cpp {
-        CircomTracer::trace_program_cpp(source_path, &source_code, out_dir)
-    } else {
-        CircomTracer::trace_program(source_path, &source_code, out_dir)
-    }
+    CircomTracer::trace_program_with_libs(source_path, &source_code, out_dir, use_cpp, libs)
 }

@@ -20,7 +20,11 @@
 //! * `component name = Template(args);` and `name.signal <== expr;`
 //!   wiring,
 //! * member access `comp.signal` reading the wired sub-template's
-//!   output value.
+//!   output value,
+//! * `==>` / `-->`, `var x[N]`, `component c;`, `while`, integer
+//!   `\` and array literals. `**` is left-associative. A definition
+//!   that still cannot be parsed keeps its error until `main`
+//!   reaches it.
 //!
 //! Anything outside this set falls back to the legacy brace-tracking
 //! parser in `tracer.rs`.
@@ -136,6 +140,8 @@ pub enum Expr {
     /// instantiation but never appears in normal expressions in the
     /// shipped fixtures (instantiations are lifted to `ComponentDecl`).
     Call(String, Vec<Expr>),
+    /// Array literal `[a, b, ...]`.
+    Array(Vec<Expr>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,7 +150,10 @@ pub enum BinOp {
     Sub,
     Mul,
     Div,
+    /// Circom `\` — quotient of integer division.
+    IntDiv,
     Mod,
+    Pow,
     Lt,
     Le,
     Gt,
@@ -168,11 +177,12 @@ pub enum UnaryOp {
 
 #[derive(Debug, Clone)]
 pub enum Stmt {
-    /// `var x;` or `var x = expr;`.
+    /// `var x;` or `var x = expr;` or `var x[N];`.
     VarDecl {
         line: u32,
         name: String,
         init: Option<Expr>,
+        dims: Vec<Expr>,
     },
     /// `signal x;` / `signal input x;` / `signal output x;`.  Optional
     /// dimensions for arrays, e.g. `signal x[3];`.
@@ -216,6 +226,12 @@ pub enum Stmt {
         update: Box<Stmt>,
         body: Vec<Stmt>,
     },
+    /// `while (cond) { body }`.
+    While {
+        line: u32,
+        cond: Expr,
+        body: Vec<Stmt>,
+    },
     /// `component name = Template(args);`.
     ComponentDecl {
         line: u32,
@@ -223,6 +239,8 @@ pub enum Stmt {
         template: String,
         args: Vec<Expr>,
     },
+    /// `component name;` — instantiated later by `name = Template(args);`.
+    ComponentPlaceholder { line: u32, name: String },
     /// `component name[N];` — a component-array declaration, with each
     /// element instantiated separately (typically inside a for loop)
     /// via `name[i] = Template(args);`.  Stored separately from
@@ -256,6 +274,9 @@ pub enum Stmt {
 #[derive(Debug, Clone)]
 pub struct Template {
     pub name: String,
+    /// File that declares this template. Empty when the parser was
+    /// given source text without a path.
+    pub file: std::path::PathBuf,
     /// 1-based source line of the `template` keyword.
     pub line: u32,
     /// Numeric / generic parameters declared in the template's header
@@ -272,6 +293,9 @@ pub struct Template {
     ///   `input BusName() var;` -> `("var", "BusName")` pairs in source
     /// order.  Mirrored from the body's `Stmt::InputBusDecl` entries.
     pub input_buses: Vec<(String, String)>,
+    /// Set when the template body could not be parsed. Raised only
+    /// when evaluation reaches this definition.
+    pub parse_error: Option<String>,
 }
 
 /// A parsed `function` definition (compile-time, no signals or
@@ -282,6 +306,8 @@ pub struct Template {
 #[derive(Debug, Clone)]
 pub struct Function {
     pub name: String,
+    /// File that declares this function.
+    pub file: std::path::PathBuf,
     /// 1-based source line of the `function` keyword.
     pub line: u32,
     /// Formal parameters bound at call sites.
@@ -289,6 +315,9 @@ pub struct Function {
     /// Body statements in source order; the last `return` carries the
     /// computed value back to the caller.
     pub body: Vec<Stmt>,
+    /// Set when the function body could not be parsed. Raised only
+    /// when a call reaches this definition.
+    pub parse_error: Option<String>,
 }
 
 /// A parsed `bus NAME() { signal a; signal b; ... }` declaration
@@ -300,6 +329,8 @@ pub struct Function {
 #[derive(Debug, Clone)]
 pub struct Bus {
     pub name: String,
+    /// File that declares this bus.
+    pub file: std::path::PathBuf,
     /// 1-based source line of the `bus` keyword.
     pub line: u32,
     /// Field names declared inside the bus body, in source order.
@@ -316,6 +347,7 @@ pub struct Bus {
 pub enum Tok {
     Ident(String),
     Int(String), // Lexed as string so we can preserve large literals; we parse to i64 lazily.
+    Str(String),
     Punct(String),
     Eof,
 }
@@ -362,6 +394,32 @@ fn tokenize(src: &str) -> Vec<LexedTok> {
             i = (i + 2).min(bytes.len());
             continue;
         }
+        // String literal, used by `log("...")` and similar.
+        if b == b'"' {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\n' {
+                    line += 1;
+                }
+                i += 1;
+            }
+            let text = std::str::from_utf8(&bytes[start..i.min(bytes.len())])
+                .unwrap_or("")
+                .to_string();
+            if i < bytes.len() {
+                i += 1;
+            }
+            out.push(LexedTok {
+                tok: Tok::Str(text),
+                line,
+            });
+            continue;
+        }
         // Identifier
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
@@ -397,7 +455,10 @@ fn tokenize(src: &str) -> Vec<LexedTok> {
         } else {
             ""
         };
-        if matches!(three, "<==" | "===" | "<--" | "==>" | "-->" | ">>=" | "<<=") {
+        if matches!(
+            three,
+            "<==" | "===" | "<--" | "==>" | "-->" | ">>=" | "<<=" | "**="
+        ) {
             out.push(LexedTok {
                 tok: Tok::Punct(three.to_string()),
                 line,
@@ -420,6 +481,7 @@ fn tokenize(src: &str) -> Vec<LexedTok> {
                 | "-="
                 | "*="
                 | "/="
+                | "**"
         ) {
             out.push(LexedTok {
                 tok: Tok::Punct(two.to_string()),
@@ -449,11 +511,20 @@ fn tokenize(src: &str) -> Vec<LexedTok> {
 struct Parser {
     toks: Vec<LexedTok>,
     pos: usize,
+    file: String,
 }
 
 impl Parser {
-    fn new(toks: Vec<LexedTok>) -> Self {
-        Self { toks, pos: 0 }
+    fn with_file(toks: Vec<LexedTok>, file: String) -> Self {
+        Self { toks, pos: 0, file }
+    }
+
+    fn err_here(&self, message: impl AsRef<str>) -> String {
+        if self.file.is_empty() {
+            format!("{} at line {}", message.as_ref(), self.peek_line())
+        } else {
+            format!("{}:{}: {}", self.file, self.peek_line(), message.as_ref())
+        }
     }
 
     fn peek(&self) -> &Tok {
@@ -486,12 +557,7 @@ impl Parser {
         if self.eat_punct(s) {
             Ok(())
         } else {
-            Err(format!(
-                "expected `{}` at line {}, got {:?}",
-                s,
-                self.peek_line(),
-                self.peek()
-            ))
+            Err(self.err_here(format!("expected `{}`, got {:?}", s, self.peek())))
         }
     }
     fn eat_ident(&mut self, name: &str) -> bool {
@@ -504,15 +570,11 @@ impl Parser {
         false
     }
     fn expect_ident(&mut self) -> Result<String, String> {
-        let line = self.peek_line();
         if let Tok::Ident(s) = self.peek().clone() {
             self.bump();
             Ok(s)
         } else {
-            Err(format!(
-                "expected identifier at line {line}, got {:?}",
-                self.peek()
-            ))
+            Err(self.err_here(format!("expected identifier, got {:?}", self.peek())))
         }
     }
 
@@ -661,17 +723,30 @@ impl Parser {
         Ok(lhs)
     }
     fn parse_mul(&mut self) -> Result<Expr, String> {
-        let mut lhs = self.parse_unary()?;
+        let mut lhs = self.parse_pow()?;
         while let Tok::Punct(p) = self.peek() {
             let op = match p.as_str() {
                 "*" => BinOp::Mul,
                 "/" => BinOp::Div,
+                "\\" => BinOp::IntDiv,
                 "%" => BinOp::Mod,
                 _ => break,
             };
             self.bump();
-            let rhs = self.parse_unary()?;
+            let rhs = self.parse_pow()?;
             lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+    /// `**` binds stronger than `*` and associates to the left, matching
+    /// `Expression3` in the compiler grammar: `2 * 3 ** 2` is `2 * (3 ** 2)`,
+    /// and `2 ** 3 ** 2` is `(2 ** 3) ** 2`.
+    fn parse_pow(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_unary()?;
+        while matches!(self.peek(), Tok::Punct(p) if p == "**") {
+            self.bump();
+            let rhs = self.parse_unary()?;
+            lhs = Expr::Binary(BinOp::Pow, Box::new(lhs), Box::new(rhs));
         }
         Ok(lhs)
     }
@@ -738,17 +813,31 @@ impl Parser {
                 }
                 Ok(Expr::Ident(name))
             }
+            Tok::Str(_) => {
+                self.bump();
+                Ok(Expr::Int(0))
+            }
             Tok::Punct(p) if p == "(" => {
                 self.bump();
                 let e = self.parse_expr()?;
                 self.expect_punct(")")?;
                 Ok(Expr::Paren(Box::new(e)))
             }
-            t => Err(format!(
-                "unexpected token {:?} at line {}",
-                t,
-                self.peek_line()
-            )),
+            Tok::Punct(p) if p == "[" => {
+                self.bump();
+                let mut items = Vec::new();
+                if !matches!(self.peek(), Tok::Punct(q) if q == "]") {
+                    loop {
+                        items.push(self.parse_expr()?);
+                        if !self.eat_punct(",") {
+                            break;
+                        }
+                    }
+                }
+                self.expect_punct("]")?;
+                Ok(Expr::Array(items))
+            }
+            t => Err(self.err_here(format!("unexpected token {:?}", t))),
         }
     }
 
@@ -759,9 +848,109 @@ impl Parser {
         let mut stmts = Vec::new();
         while !matches!(self.peek(), Tok::Punct(p) if p == "}") && !matches!(self.peek(), Tok::Eof)
         {
-            stmts.push(self.parse_stmt()?);
+            stmts.extend(self.parse_stmt_list()?);
         }
         self.expect_punct("}")?;
+        Ok(stmts)
+    }
+
+    fn parse_stmt_list(&mut self) -> Result<Vec<Stmt>, String> {
+        if matches!(self.peek(), Tok::Ident(s) if s == "signal") {
+            return self.parse_signal_decls();
+        }
+        if matches!(self.peek(), Tok::Ident(s) if s == "var") {
+            return self.parse_var_decls();
+        }
+        Ok(vec![self.parse_stmt()?])
+    }
+
+    fn parse_var_decls(&mut self) -> Result<Vec<Stmt>, String> {
+        let line = self.peek_line();
+        self.expect_ident()?; // var
+        let mut stmts = Vec::new();
+        loop {
+            let name = self.expect_ident()?;
+            let mut dims = Vec::new();
+            while self.eat_punct("[") {
+                dims.push(self.parse_expr()?);
+                self.expect_punct("]")?;
+            }
+            let init = if self.eat_punct("=") {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            stmts.push(Stmt::VarDecl {
+                line,
+                name,
+                init,
+                dims,
+            });
+            if !self.eat_punct(",") {
+                break;
+            }
+        }
+        self.eat_punct(";");
+        Ok(stmts)
+    }
+
+    fn parse_signal_decls(&mut self) -> Result<Vec<Stmt>, String> {
+        let line = self.peek_line();
+        self.bump(); // signal
+        let kind = if self.eat_ident("input") {
+            SignalKind::Input
+        } else if self.eat_ident("output") {
+            SignalKind::Output
+        } else {
+            SignalKind::Intermediate
+        };
+        // Optional Circom 2.1+ signal tag block:
+        // `signal input {tag} a;` or `signal output {tag} x <== ...;`.
+        if self.eat_punct("{") {
+            while !matches!(self.peek(), Tok::Punct(p) if p == "}")
+                && !matches!(self.peek(), Tok::Eof)
+            {
+                self.bump();
+            }
+            self.eat_punct("}");
+        }
+        let mut stmts = Vec::new();
+        loop {
+            let name = self.expect_ident()?;
+            let mut dims = Vec::new();
+            while self.eat_punct("[") {
+                dims.push(self.parse_expr()?);
+                self.expect_punct("]")?;
+            }
+            stmts.push(Stmt::SignalDecl {
+                line,
+                name: name.clone(),
+                kind: kind.clone(),
+                dims,
+            });
+            let assign_op = if self.eat_punct("<==") {
+                Some(AssignOp::SignalAssignConstrain)
+            } else if self.eat_punct("<--") {
+                Some(AssignOp::SignalAssign)
+            } else if self.eat_punct("=") {
+                Some(AssignOp::VarAssign)
+            } else {
+                None
+            };
+            if let Some(op) = assign_op {
+                let rhs = self.parse_expr()?;
+                stmts.push(Stmt::Assign {
+                    line,
+                    op,
+                    lhs: Expr::Ident(name),
+                    rhs,
+                });
+            }
+            if !self.eat_punct(",") {
+                break;
+            }
+        }
+        self.eat_punct(";");
         Ok(stmts)
     }
 
@@ -770,13 +959,23 @@ impl Parser {
         // var declaration
         if self.eat_ident("var") {
             let name = self.expect_ident()?;
+            let mut dims = Vec::new();
+            while self.eat_punct("[") {
+                dims.push(self.parse_expr()?);
+                self.expect_punct("]")?;
+            }
             let init = if self.eat_punct("=") {
                 Some(self.parse_expr()?)
             } else {
                 None
             };
             self.eat_punct(";");
-            return Ok(Stmt::VarDecl { line, name, init });
+            return Ok(Stmt::VarDecl {
+                line,
+                name,
+                init,
+                dims,
+            });
         }
         // bus-typed input declaration (Circom 2.2+):
         //   `input BusName() var;`
@@ -880,6 +1079,10 @@ impl Parser {
                 self.eat_punct(";");
                 return Ok(Stmt::ComponentArrayDecl { line, name, dims });
             }
+            if self.eat_punct(";") || matches!(self.peek(), Tok::Punct(p) if p == "," || p == ";") {
+                self.eat_punct(";");
+                return Ok(Stmt::ComponentPlaceholder { line, name });
+            }
             self.expect_punct("=")?;
             let template = self.expect_ident()?;
             self.expect_punct("(")?;
@@ -927,6 +1130,18 @@ impl Parser {
                 else_block,
             });
         }
+        // while
+        if self.eat_ident("while") {
+            self.expect_punct("(")?;
+            let cond = self.parse_expr()?;
+            self.expect_punct(")")?;
+            let body = if matches!(self.peek(), Tok::Punct(p) if p == "{") {
+                self.parse_block()?
+            } else {
+                vec![self.parse_stmt()?]
+            };
+            return Ok(Stmt::While { line, cond, body });
+        }
         // for
         if self.eat_ident("for") {
             self.expect_punct("(")?;
@@ -949,6 +1164,26 @@ impl Parser {
                 cond,
                 update: Box::new(update),
                 body,
+            });
+        }
+        // `log(...)` is a witness-generation debug directive. The WASM
+        // calculator emits the text; the evaluator only needs to accept
+        // the statement so the surrounding template still parses.
+        if self.eat_ident("log") {
+            self.expect_punct("(")?;
+            if !matches!(self.peek(), Tok::Punct(p) if p == ")") {
+                loop {
+                    let _ = self.parse_expr()?;
+                    if !self.eat_punct(",") {
+                        break;
+                    }
+                }
+            }
+            self.expect_punct(")")?;
+            self.eat_punct(";");
+            return Ok(Stmt::ExprStmt {
+                line,
+                expr: Expr::Int(0),
             });
         }
         // return (rare in template bodies but supported in function defs)
@@ -990,6 +1225,26 @@ impl Parser {
                 lhs,
                 rhs,
             }
+        } else if self.eat_punct("==>") {
+            // `lhs ==> rhs` is `rhs <== lhs`.
+            let rhs = self.parse_expr()?;
+            self.eat_punct(";");
+            Stmt::Assign {
+                line: line_of_op.min(line),
+                op: AssignOp::SignalAssignConstrain,
+                lhs: rhs,
+                rhs: lhs,
+            }
+        } else if self.eat_punct("-->") {
+            // `lhs --> rhs` is `rhs <-- lhs`.
+            let rhs = self.parse_expr()?;
+            self.eat_punct(";");
+            Stmt::Assign {
+                line: line_of_op.min(line),
+                op: AssignOp::SignalAssign,
+                lhs: rhs,
+                rhs: lhs,
+            }
         } else if self.eat_punct("=") {
             let rhs = self.parse_expr()?;
             self.eat_punct(";");
@@ -1007,6 +1262,14 @@ impl Parser {
                         args: args.clone(),
                     });
                 }
+            }
+            if let (Expr::Ident(name), Expr::Call(tmpl, args)) = (&lhs, &rhs) {
+                return Ok(Stmt::ComponentDecl {
+                    line,
+                    name: name.clone(),
+                    template: tmpl.clone(),
+                    args: args.clone(),
+                });
             }
             Stmt::Assign {
                 line,
@@ -1134,13 +1397,27 @@ impl Parser {
             }
         }
         self.expect_punct(")")?;
-        let body = self.parse_block()?;
-        Ok(Function {
-            name,
-            line,
-            params,
-            body,
-        })
+        match self.parse_block() {
+            Ok(body) => Ok(Function {
+                name,
+                file: std::path::PathBuf::from(&self.file),
+                line,
+                params,
+                body,
+                parse_error: None,
+            }),
+            Err(e) => {
+                self.skip_definition_remainder();
+                Ok(Function {
+                    name,
+                    file: std::path::PathBuf::from(&self.file),
+                    line,
+                    params,
+                    body: Vec::new(),
+                    parse_error: Some(e),
+                })
+            }
+        }
     }
 
     fn parse_template(&mut self) -> Result<Template, String> {
@@ -1172,7 +1449,13 @@ impl Parser {
             }
         }
         self.expect_punct(")")?;
-        let body = self.parse_block()?;
+        let (body, parse_error) = match self.parse_block() {
+            Ok(body) => (body, None),
+            Err(e) => {
+                self.skip_definition_remainder();
+                (Vec::new(), Some(e))
+            }
+        };
         let input_signals: Vec<String> = body
             .iter()
             .filter_map(|s| match s {
@@ -1193,12 +1476,48 @@ impl Parser {
             .collect();
         Ok(Template {
             name,
+            file: std::path::PathBuf::from(&self.file),
             line,
             generic_params,
             body,
             input_signals,
             input_buses,
+            parse_error,
         })
+    }
+
+    fn skip_definition_remainder(&mut self) {
+        let mut depth = 0i32;
+        let mut seen_brace = false;
+        loop {
+            match self.peek().clone() {
+                Tok::Eof => break,
+                Tok::Punct(p) if p == "{" => {
+                    seen_brace = true;
+                    depth += 1;
+                    self.bump();
+                }
+                Tok::Punct(p) if p == "}" => {
+                    self.bump();
+                    depth -= 1;
+                    if seen_brace && depth <= 0 {
+                        break;
+                    }
+                }
+                Tok::Ident(name)
+                    if !seen_brace
+                        && matches!(
+                            name.as_str(),
+                            "template" | "function" | "pragma" | "include" | "component" | "bus"
+                        ) =>
+                {
+                    break;
+                }
+                _ => {
+                    self.bump();
+                }
+            }
+        }
     }
 }
 
@@ -1214,7 +1533,7 @@ pub fn parse_templates(src: &str) -> Vec<Template> {
 /// the recorder's function table and resolve `Expr::Call(f, args)`
 /// references inside template / function bodies.
 pub fn parse_program(src: &str) -> (Vec<Template>, Vec<Function>) {
-    let (templates, functions, _) = parse_program_with_buses(src);
+    let (templates, functions, _) = parse_program_with_buses(src).unwrap_or_else(|e| panic!("{e}"));
     (templates, functions)
 }
 
@@ -1222,9 +1541,17 @@ pub fn parse_program(src: &str) -> (Vec<Template>, Vec<Function>) {
 /// (Circom 2.2+ composite types).  Kept as a separate entry point so
 /// the existing `parse_program` callers don't have to thread the
 /// (currently empty for ~99% of fixtures) bus list through.
-pub fn parse_program_with_buses(src: &str) -> (Vec<Template>, Vec<Function>, Vec<Bus>) {
+pub type ParsedProgram = (Vec<Template>, Vec<Function>, Vec<Bus>);
+
+pub fn parse_program_with_buses(src: &str) -> Result<ParsedProgram, String> {
+    parse_program_in_file(src, "")
+}
+
+/// Parse one source file, tagging every definition with `file` and
+/// reporting parse errors as `file:line: message`.
+pub fn parse_program_in_file(src: &str, file: &str) -> Result<ParsedProgram, String> {
     let toks = tokenize(src);
-    let mut parser = Parser::new(toks);
+    let mut parser = Parser::with_file(toks, file.to_string());
     let mut templates = Vec::new();
     let mut functions = Vec::new();
     let mut buses = Vec::new();
@@ -1308,6 +1635,7 @@ pub fn parse_program_with_buses(src: &str) -> (Vec<Template>, Vec<Function>, Vec
                 }
                 buses.push(Bus {
                     name: bus_name,
+                    file: std::path::PathBuf::from(&parser.file),
                     line,
                     fields,
                 });
@@ -1334,16 +1662,17 @@ pub fn parse_program_with_buses(src: &str) -> (Vec<Template>, Vec<Function>, Vec
                 match parser.parse_template() {
                     Ok(t) => templates.push(t),
                     Err(e) => {
-                        eprintln!("circom evaluator: template parse error: {e}");
-                        // skip to next `template` keyword to continue
-                        while !matches!(parser.peek(), Tok::Eof) {
-                            if let Tok::Ident(n) = parser.peek() {
-                                if n == "template" || n == "function" || n == "component" {
-                                    break;
-                                }
-                            }
-                            parser.bump();
-                        }
+                        parser.skip_definition_remainder();
+                        templates.push(Template {
+                            name: format!("<unparsed@{e}>"),
+                            file: std::path::PathBuf::from(&parser.file),
+                            line: parser.peek_line(),
+                            generic_params: Vec::new(),
+                            body: Vec::new(),
+                            input_signals: Vec::new(),
+                            input_buses: Vec::new(),
+                            parse_error: Some(e),
+                        });
                     }
                 }
             }
@@ -1352,16 +1681,15 @@ pub fn parse_program_with_buses(src: &str) -> (Vec<Template>, Vec<Function>, Vec
                 match parser.parse_function() {
                     Ok(f) => functions.push(f),
                     Err(e) => {
-                        eprintln!("circom evaluator: function parse error: {e}");
-                        // skip to next top-level keyword to continue
-                        while !matches!(parser.peek(), Tok::Eof) {
-                            if let Tok::Ident(n) = parser.peek() {
-                                if n == "template" || n == "function" || n == "component" {
-                                    break;
-                                }
-                            }
-                            parser.bump();
-                        }
+                        parser.skip_definition_remainder();
+                        functions.push(Function {
+                            name: format!("<unparsed@{e}>"),
+                            file: std::path::PathBuf::from(&parser.file),
+                            line: parser.peek_line(),
+                            params: Vec::new(),
+                            body: Vec::new(),
+                            parse_error: Some(e),
+                        });
                     }
                 }
             }
@@ -1374,12 +1702,17 @@ pub fn parse_program_with_buses(src: &str) -> (Vec<Template>, Vec<Function>, Vec
                 }
                 parser.eat_punct(";");
             }
-            _ => {
+            other => {
+                // Keep scanning so a construct outside any definition
+                // does not hide later templates. The leftover token is
+                // reported only if evaluation needs this file's main
+                // template and it never appeared.
+                let _ = other;
                 parser.bump();
             }
         }
     }
-    (templates, functions, buses)
+    Ok((templates, functions, buses))
 }
 
 // ---------------------------------------------------------------------------
@@ -1537,6 +1870,9 @@ fn walk_for_boolean(stmts: &[Stmt], out: &mut std::collections::HashSet<String>)
             Stmt::For { body, .. } => {
                 walk_for_boolean(body, out);
             }
+            Stmt::While { body, .. } => {
+                walk_for_boolean(body, out);
+            }
             _ => {}
         }
     }
@@ -1602,6 +1938,12 @@ fn bool_signal_from_mul_minus_one(e: &Expr) -> Option<String> {
 /// not outputs), which is the bug that made every recorded
 /// intermediate output value surface as 0.
 pub fn evaluate_template(template: &Template, ctx: &EvalContext) -> EvalResult {
+    if template.parse_error.is_some() {
+        return EvalResult {
+            events: Vec::new(),
+            outputs: HashMap::new(),
+        };
+    }
     // Install the function table for the duration of this evaluation
     // so `Expr::Call(name, args)` inside `<==` RHS / `var` inits
     // resolves against the program's `function` definitions.  The
@@ -1634,9 +1976,19 @@ pub fn evaluate_template(template: &Template, ctx: &EvalContext) -> EvalResult {
         env.insert(name.clone(), Value::Int(v));
     }
 
-    // Pre-seed input signal values.
+    // Pre-seed input signal values. Array elements arrive as `in[0]`.
     for (name, value) in &ctx.input_signals {
-        env.insert(name.clone(), Value::Int(*value));
+        if let Some((base, idx)) = split_indexed_name(name) {
+            let entry = env.entry(base).or_insert_with(|| Value::Array(Vec::new()));
+            if let Value::Array(arr) = entry {
+                if idx >= arr.len() {
+                    arr.resize(idx + 1, Value::Int(0));
+                }
+                arr[idx] = Value::Int(*value);
+            }
+        } else {
+            env.insert(name.clone(), Value::Int(*value));
+        }
     }
 
     // Pre-seed bus-typed inputs as `Value::Component`-shaped slots so
@@ -1766,12 +2118,10 @@ pub fn evaluate_template(template: &Template, ctx: &EvalContext) -> EvalResult {
     let mut work_env = env.clone();
     for stmt in &template.body {
         match stmt {
-            Stmt::VarDecl { name, init, .. } => {
-                let val = init
-                    .as_ref()
-                    .and_then(|e| eval_expr(e, &work_env).and_then(|v| v.as_int()))
-                    .unwrap_or(0);
-                work_env.insert(name.clone(), Value::Int(val));
+            Stmt::VarDecl {
+                name, init, dims, ..
+            } => {
+                work_env.insert(name.clone(), bind_var(name, init.as_ref(), dims, &work_env));
             }
             Stmt::ComponentDecl { name, .. } => {
                 if expected_wire_counts.get(name).copied().unwrap_or(0) == 0 {
@@ -1789,10 +2139,19 @@ pub fn evaluate_template(template: &Template, ctx: &EvalContext) -> EvalResult {
                         continue;
                     }
                 }
-                let val = eval_expr(rhs, &work_env)
-                    .and_then(|v| v.as_int())
-                    .unwrap_or(0);
-                apply_lvalue(lhs, val, &mut work_env);
+                if let Expr::Index(member_box, _) = lhs {
+                    if let Expr::Member(comp_box, _) = member_box.as_ref() {
+                        if let Expr::Ident(comp_name) = comp_box.as_ref() {
+                            let cnt = wired_counts.entry(comp_name.clone()).or_insert(0);
+                            *cnt += 1;
+                            if *cnt >= expected_wire_counts.get(comp_name).copied().unwrap_or(0) {
+                                eval_component_now(comp_name, &mut work_env, &mut evaluated_comps);
+                            }
+                            continue;
+                        }
+                    }
+                }
+                apply_assignment(lhs, rhs, &mut work_env);
             }
             _ => {}
         }
@@ -1827,10 +2186,18 @@ pub fn evaluate_template(template: &Template, ctx: &EvalContext) -> EvalResult {
             ..
         } = stmt
         {
-            if let Some(v) = env.get(name).and_then(Value::as_int) {
-                outputs.insert(name.clone(), v);
-            } else {
-                outputs.insert(name.clone(), 0);
+            match env.get(name) {
+                Some(Value::Array(items)) => {
+                    for (i, item) in items.iter().enumerate() {
+                        outputs.insert(format!("{name}[{i}]"), item.as_int().unwrap_or(0));
+                    }
+                }
+                Some(v) => {
+                    outputs.insert(name.clone(), v.as_int().unwrap_or(0));
+                }
+                None => {
+                    outputs.insert(name.clone(), 0);
+                }
             }
         }
     }
@@ -1946,23 +2313,35 @@ fn collect_components_with_wires(
                             }
                         }
                     }
+                    // `comp.in[0] <== expr;`
+                    if let Expr::Index(member_box, idx_expr) = lhs {
+                        if let Expr::Member(comp_box, signal) = member_box.as_ref() {
+                            if let Expr::Ident(comp_name) = comp_box.as_ref() {
+                                let idx = eval_expr(idx_expr, env)
+                                    .and_then(|v| v.as_int())
+                                    .unwrap_or(0);
+                                comp_wires
+                                    .entry(comp_name.clone())
+                                    .or_default()
+                                    .push((format!("{signal}[{idx}]"), rhs.clone()));
+                                continue;
+                            }
+                        }
+                    }
                 }
-                let value = eval_expr(rhs, env).and_then(|v| v.as_int()).unwrap_or(0);
-                apply_lvalue(lhs, value, env);
+                apply_assignment(lhs, rhs, env);
             }
-            Stmt::VarDecl { name, init, .. } => {
-                let val = init
-                    .as_ref()
-                    .and_then(|e| eval_expr(e, env).and_then(|v| v.as_int()))
-                    .unwrap_or(0);
-                env.insert(name.clone(), Value::Int(val));
+            Stmt::VarDecl {
+                name, init, dims, ..
+            } => {
+                env.insert(name.clone(), bind_var(name, init.as_ref(), dims, env));
             }
             Stmt::SignalDecl { name, dims, .. } => {
                 if dims.is_empty() {
                     if !env.contains_key(name) {
                         env.insert(name.clone(), Value::UnsetSignal);
                     }
-                } else {
+                } else if !matches!(env.get(name), Some(Value::Array(_))) {
                     let n = dims
                         .first()
                         .and_then(|e| eval_expr(e, env).and_then(|v| v.as_int()))
@@ -1981,6 +2360,17 @@ fn collect_components_with_wires(
                     collect_components_with_wires(then_block, env, comp_decls, comp_wires);
                 } else {
                     collect_components_with_wires(else_block, env, comp_decls, comp_wires);
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                let mut iterations = 0usize;
+                while iterations < 10_000 {
+                    let c = eval_expr(cond, env).and_then(|v| v.as_int()).unwrap_or(0);
+                    if c == 0 {
+                        break;
+                    }
+                    collect_components_with_wires(body, env, comp_decls, comp_wires);
+                    iterations += 1;
                 }
             }
             Stmt::For {
@@ -2070,15 +2460,12 @@ fn collect_components(
                 }
                 // Non-wire assignment — apply to env so subsequent
                 // reads see the updated value.
-                let value = eval_expr(rhs, env).and_then(|v| v.as_int()).unwrap_or(0);
-                apply_lvalue(lhs, value, env);
+                apply_assignment(lhs, rhs, env);
             }
-            Stmt::VarDecl { name, init, .. } => {
-                let val = init
-                    .as_ref()
-                    .and_then(|e| eval_expr(e, env).and_then(|v| v.as_int()))
-                    .unwrap_or(0);
-                env.insert(name.clone(), Value::Int(val));
+            Stmt::VarDecl {
+                name, init, dims, ..
+            } => {
+                env.insert(name.clone(), bind_var(name, init.as_ref(), dims, env));
             }
             Stmt::SignalDecl { name, dims, .. } => {
                 if dims.is_empty() {
@@ -2180,20 +2567,15 @@ fn eval_stmt(
     bool_signals: &std::collections::HashSet<String>,
 ) {
     match stmt {
-        Stmt::VarDecl { line, name, init } => {
-            let val = init
-                .as_ref()
-                .and_then(|e| eval_expr(e, env).and_then(|v| v.as_int()))
-                .unwrap_or(0);
-            env.insert(name.clone(), Value::Int(val));
-            events.push(EvalEvent {
-                line: *line,
-                kind: EvalEventKind::Variable {
-                    name: name.clone(),
-                    value: val,
-                    is_bool: false,
-                },
-            });
+        Stmt::VarDecl {
+            line,
+            name,
+            init,
+            dims,
+        } => {
+            let bound = bind_var(name, init.as_ref(), dims, env);
+            env.insert(name.clone(), bound.clone());
+            emit_bound_value(events, *line, name, &bound);
         }
         Stmt::InputBusDecl {
             line,
@@ -2273,12 +2655,15 @@ fn eval_stmt(
             } else {
                 // Array signal: pre-allocate the slot.  Walk only the
                 // first dimension; multi-dim is not exercised by the
-                // shipped fixtures.
-                let n = dims
-                    .first()
-                    .and_then(|e| eval_expr(e, env).and_then(|v| v.as_int()))
-                    .unwrap_or(0) as usize;
-                env.insert(name.clone(), Value::Array(vec![Value::Int(0); n]));
+                // shipped fixtures. Keep values already wired in as
+                // `name[i]` inputs.
+                if !matches!(env.get(name), Some(Value::Array(_))) {
+                    let n = dims
+                        .first()
+                        .and_then(|e| eval_expr(e, env).and_then(|v| v.as_int()))
+                        .unwrap_or(0) as usize;
+                    env.insert(name.clone(), Value::Array(vec![Value::Int(0); n]));
+                }
                 events.push(EvalEvent {
                     line: *line,
                     kind: EvalEventKind::Step,
@@ -2286,13 +2671,19 @@ fn eval_stmt(
             }
         }
         Stmt::Assign { line, op, lhs, rhs } => {
-            let value = eval_expr(rhs, env).and_then(|v| v.as_int()).unwrap_or(0);
+            let rhs_val = eval_expr(rhs, env).unwrap_or(Value::Int(0));
             // Resolve indices against the current env *before* applying
             // the assignment so `out[i] <-- ...` renders as `out[3]`
             // when `i = 3` rather than the placeholder `out[?]`.  This
             // is the only path that surfaces array element names to the
             // recorder's variable-event sink.
             let lhs_name = expr_to_name_with_env(lhs, Some(env));
+            if let (Expr::Ident(name), Value::Array(items)) = (lhs, &rhs_val) {
+                env.insert(name.clone(), Value::Array(items.clone()));
+                emit_bound_value(events, *line, name, &rhs_val);
+                return;
+            }
+            let value = rhs_val.as_int().unwrap_or(0);
             // Apply the assignment to the env regardless of the operator.
             apply_lvalue(lhs, value, env);
 
@@ -2338,6 +2729,23 @@ fn eval_stmt(
                                     kind: EvalEventKind::Wire {
                                         comp_name: synthetic,
                                         signal_name: signal.clone(),
+                                        value,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                    if let Expr::Index(member_box, idx_expr) = lhs {
+                        if let Expr::Member(comp_box, signal) = member_box.as_ref() {
+                            if let Expr::Ident(comp_name) = comp_box.as_ref() {
+                                let idx = eval_expr(idx_expr, env)
+                                    .and_then(|v| v.as_int())
+                                    .unwrap_or(0);
+                                events.push(EvalEvent {
+                                    line: *line,
+                                    kind: EvalEventKind::Wire {
+                                        comp_name: comp_name.clone(),
+                                        signal_name: format!("{signal}[{idx}]"),
                                         value,
                                     },
                                 });
@@ -2427,6 +2835,22 @@ fn eval_stmt(
                 eval_block(else_block, env, events, ctx, bool_signals);
             }
         }
+        Stmt::While { line, cond, body } => {
+            let mut iterations = 0usize;
+            const MAX_ITERATIONS: usize = 10_000;
+            while iterations < MAX_ITERATIONS {
+                let c = eval_expr(cond, env).and_then(|v| v.as_int()).unwrap_or(0);
+                if c == 0 {
+                    break;
+                }
+                events.push(EvalEvent {
+                    line: *line,
+                    kind: EvalEventKind::Step,
+                });
+                eval_block(body, env, events, ctx, bool_signals);
+                iterations += 1;
+            }
+        }
         Stmt::For {
             line,
             init,
@@ -2505,6 +2929,12 @@ fn eval_stmt(
                 },
             });
         }
+        Stmt::ComponentPlaceholder { line, .. } => {
+            events.push(EvalEvent {
+                line: *line,
+                kind: EvalEventKind::Step,
+            });
+        }
         Stmt::ComponentArrayDecl { line, .. } => {
             // Array slot is pre-allocated by the wire-collection pre-pass
             // (the per-element synthetic Component entries are also
@@ -2557,6 +2987,79 @@ fn eval_stmt(
             events.push(EvalEvent {
                 line: *line,
                 kind: EvalEventKind::Step,
+            });
+        }
+    }
+}
+
+fn split_indexed_name(name: &str) -> Option<(String, usize)> {
+    let (base, rest) = name.split_once('[')?;
+    let idx = rest.strip_suffix(']')?.parse().ok()?;
+    Some((base.to_string(), idx))
+}
+
+fn bind_var(
+    _name: &str,
+    init: Option<&Expr>,
+    dims: &[Expr],
+    env: &HashMap<String, Value>,
+) -> Value {
+    if dims.is_empty() {
+        let val = init
+            .and_then(|e| eval_expr(e, env).and_then(|v| v.as_int()))
+            .unwrap_or(0);
+        return Value::Int(val);
+    }
+    let n = dims
+        .first()
+        .and_then(|e| eval_expr(e, env).and_then(|v| v.as_int()))
+        .unwrap_or(0) as usize;
+    let mut arr = vec![Value::Int(0); n];
+    if let Some(expr) = init {
+        if let Some(Value::Array(items)) = eval_expr(expr, env) {
+            for (i, item) in items.into_iter().enumerate() {
+                if i < arr.len() {
+                    arr[i] = item;
+                }
+            }
+        }
+    }
+    Value::Array(arr)
+}
+
+fn apply_assignment(lhs: &Expr, rhs: &Expr, env: &mut HashMap<String, Value>) {
+    if let Some(Value::Array(items)) = eval_expr(rhs, env) {
+        if let Expr::Ident(name) = lhs {
+            env.insert(name.clone(), Value::Array(items));
+            return;
+        }
+    }
+    let value = eval_expr(rhs, env).and_then(|v| v.as_int()).unwrap_or(0);
+    apply_lvalue(lhs, value, env);
+}
+
+fn emit_bound_value(events: &mut Vec<EvalEvent>, line: u32, name: &str, value: &Value) {
+    match value {
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                events.push(EvalEvent {
+                    line,
+                    kind: EvalEventKind::Variable {
+                        name: format!("{name}[{i}]"),
+                        value: item.as_int().unwrap_or(0),
+                        is_bool: false,
+                    },
+                });
+            }
+        }
+        other => {
+            events.push(EvalEvent {
+                line,
+                kind: EvalEventKind::Variable {
+                    name: name.to_string(),
+                    value: other.as_int().unwrap_or(0),
+                    is_bool: false,
+                },
             });
         }
     }
@@ -2679,13 +3182,29 @@ fn eval_expr_with_fns(
             }
         }
         Expr::Index(b, idx) => {
-            let base = eval_expr_with_fns(b, env, fns)?;
             let i = eval_expr_with_fns(idx, env, fns).and_then(|v| v.as_int())? as usize;
+            if let Expr::Member(comp_box, signal) = b.as_ref() {
+                let base = eval_expr_with_fns(comp_box, env, fns)?;
+                if let Value::Component { signals, .. } = base {
+                    return signals
+                        .get(&format!("{signal}[{i}]"))
+                        .copied()
+                        .map(Value::Int);
+                }
+            }
+            let base = eval_expr_with_fns(b, env, fns)?;
             if let Value::Array(arr) = base {
                 arr.get(i).cloned()
             } else {
                 None
             }
+        }
+        Expr::Array(items) => {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                values.push(eval_expr_with_fns(item, env, fns).unwrap_or(Value::Int(0)));
+            }
+            Some(Value::Array(values))
         }
         Expr::Paren(b) => eval_expr_with_fns(b, env, fns),
         Expr::Ternary(cond, then_b, else_b) => {
@@ -2717,11 +3236,25 @@ fn eval_expr_with_fns(
                         lv / rv
                     }
                 }
+                BinOp::IntDiv => {
+                    if rv == 0 {
+                        0
+                    } else {
+                        lv / rv
+                    }
+                }
                 BinOp::Mod => {
                     if rv == 0 {
                         0
                     } else {
                         lv % rv
+                    }
+                }
+                BinOp::Pow => {
+                    if rv < 0 {
+                        0
+                    } else {
+                        lv.wrapping_pow(rv as u32)
                     }
                 }
                 BinOp::Lt => (lv < rv) as i64,
@@ -2746,6 +3279,9 @@ fn eval_expr_with_fns(
             // inputs still produce *some* trace.
             let fns = fns?;
             let func = fns.get(name)?;
+            if func.parse_error.is_some() {
+                return None;
+            }
             // Evaluate each argument in the caller's env, then bind the
             // results to the function's formal parameters in a fresh
             // env.  Functions don't see signals — only their numeric
@@ -2791,19 +3327,33 @@ fn execute_function_stmt(
     fns: &HashMap<String, Function>,
 ) -> Option<Value> {
     match stmt {
-        Stmt::VarDecl { name, init, .. } => {
-            let val = init
-                .as_ref()
-                .and_then(|e| eval_expr_with_fns(e, env, Some(fns)).and_then(|v| v.as_int()))
-                .unwrap_or(0);
-            env.insert(name.clone(), Value::Int(val));
+        Stmt::VarDecl {
+            name, init, dims, ..
+        } => {
+            env.insert(name.clone(), bind_var(name, init.as_ref(), dims, env));
             None
         }
         Stmt::Assign { lhs, rhs, .. } => {
-            let value = eval_expr_with_fns(rhs, env, Some(fns))
-                .and_then(|v| v.as_int())
-                .unwrap_or(0);
-            apply_lvalue(lhs, value, env);
+            apply_assignment(lhs, rhs, env);
+            None
+        }
+        Stmt::While { cond, body, .. } => {
+            let mut iterations = 0usize;
+            const MAX_ITERATIONS: usize = 10_000;
+            while iterations < MAX_ITERATIONS {
+                let c = eval_expr_with_fns(cond, env, Some(fns))
+                    .and_then(|v| v.as_int())
+                    .unwrap_or(0);
+                if c == 0 {
+                    break;
+                }
+                for s in body {
+                    if let Some(ret) = execute_function_stmt(s, env, fns) {
+                        return Some(ret);
+                    }
+                }
+                iterations += 1;
+            }
             None
         }
         Stmt::If {
