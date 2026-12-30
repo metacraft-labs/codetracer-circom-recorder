@@ -362,3 +362,62 @@ fn a_wrong_input_file_is_refused() {
     let error = stderr(&output);
     assert!(error.contains("input signal `d` has no value"), "{error}");
 }
+
+/// Record a circuit given as text. The recording is `null` when none exists.
+fn record_text(text: &str, input_json: Option<&str>) -> (Output, Json) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("circuit.circom");
+    std::fs::write(&source, text).unwrap();
+    let input = dir.path().join("input.json");
+    let mut extra = Vec::new();
+    if let Some(json) = input_json {
+        std::fs::write(&input, json).unwrap();
+        extra.extend(["--input", input.to_str().unwrap()]);
+    }
+    let out_dir = dir.path().join("out");
+    let output = record(&source, &out_dir, &extra);
+    (output, decode(&out_dir))
+}
+
+/// The texts of the recording's messages.
+fn messages(doc: &Json) -> Vec<&str> {
+    let events = doc["events"].as_array().expect("events").iter();
+    events
+        .filter(|e| e["kind"] == "io")
+        .filter_map(|e| e["text"].as_str())
+        .collect()
+}
+
+/// The recorded values as `name=value`. A value that shows several times in a
+/// row, as an argument and at the declaration, is listed once.
+fn value_texts(doc: &Json, calls: &[&str]) -> Vec<String> {
+    let mut values = recorded_values(doc, calls);
+    values.dedup();
+    let texts = values.iter();
+    texts
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect()
+}
+
+/// Circom 2.1.5 writes calculators that never run a main component without
+/// inputs, so only the recorder can see that this constraint fails.
+#[test]
+fn a_failed_constraint_in_a_circuit_without_inputs_is_a_failure() {
+    let text = "pragma circom 2.0.0;\n\
+                template M() {\n\
+                signal output o;\n\
+                signal p;\n\
+                p <-- 4;\n\
+                o <== p * p;\n\
+                p === 5;\n\
+                }\n\
+                component main = M();\n";
+    let (output, doc) = record_text(text, None);
+    let error = stderr(&output);
+    assert!(!output.status.success(), "{error}");
+    assert!(error.contains("line 7: lhs=4 != rhs=5"), "{error}");
+    assert_eq!(value_texts(&doc, &["main"]), ["main.p=4", "main.o=16"]);
+    let messages = messages(&doc);
+    let failure = messages.last().expect("a message");
+    assert!(failure.contains("Assert Failed"), "{messages:?}");
+}

@@ -804,15 +804,35 @@ fn record_and_dump_full(test_name: &str, program: &str) -> Option<(serde_json::V
     let source_path = test_programs_dir().join(program);
     codetracer_circom_recorder::recorder::record(&source_path, &out_dir, false)
         .expect("recorder::record should succeed");
+    Some((dump_full(&ct_print, &out_dir), source_path))
+}
 
-    let ct_files = ct_files_in(&out_dir);
+/// Like [`record_and_dump_full`], for a circuit that fails: also returns the
+/// error.
+fn record_failure_and_dump_full(
+    test_name: &str,
+    program: &str,
+) -> (serde_json::Value, PathBuf, String) {
+    let ct_print = require_ct_print(test_name);
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp_dir.path().join("traces");
+    let source_path = test_programs_dir().join(program);
+    let error = codetracer_circom_recorder::recorder::record(&source_path, &out_dir, false)
+        .expect_err("recorder::record should fail");
+    let doc = dump_full(&ct_print, &out_dir);
+    (doc, source_path, format!("{error}"))
+}
+
+/// Decode the recording in `out_dir` with `ct-print --full --strip-paths`.
+fn dump_full(ct_print: &Path, out_dir: &Path) -> serde_json::Value {
+    let ct_files = ct_files_in(out_dir);
     assert!(
         !ct_files.is_empty(),
         "expected a .ct container in {:?}",
         out_dir
     );
 
-    let output = Command::new(&ct_print)
+    let output = Command::new(ct_print)
         .args(["--full", "--strip-paths"])
         .arg(&ct_files[0])
         .output()
@@ -824,12 +844,7 @@ fn record_and_dump_full(test_name: &str, program: &str) -> Option<(serde_json::V
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let doc: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("ct-print --full should emit valid JSON");
-
-    drop(tmp_dir);
-
-    Some((doc, source_path))
+    serde_json::from_slice(&output.stdout).expect("ct-print --full should emit valid JSON")
 }
 
 /// Decode every (varname, i64) pair from step events, in event-emission
@@ -3934,12 +3949,13 @@ fn test_signal_tags_test_via_ct_print_full() {
 ///     witness calculator from rejecting the circuit).
 #[test]
 fn test_range_proof_test_via_ct_print_full() {
-    let Some((doc, source_path)) = record_and_dump_full(
+    let (doc, source_path, error) = record_failure_and_dump_full(
         "test_range_proof_test_via_ct_print_full",
         "range_proof_test.circom",
-    ) else {
-        return;
-    };
+    );
+    // A circuit with a failed constraint is a failure, also when Circom's
+    // calculator does not run it.
+    assert!(error.contains("line 42: lhs=100 != rhs=256"), "{error}");
 
     assert_metadata_program_ends_with(&doc, &source_path);
 
@@ -3954,7 +3970,7 @@ fn test_range_proof_test_via_ct_print_full() {
     assert_eq!(functions, vec!["<toplevel>", "Range", "Num2Bits"]);
 
     // ----- Constraint-violation special event -------------------------
-    // Exactly ONE io event — the synthetic out-of-range
+    // Exactly ONE violation event — the synthetic out-of-range
     // `x_out_of_range_claim === 256` constraint that the structured
     // evaluator detects as failing (LHS=100 from the `<--` literal
     // assignment, RHS=256 from the constraint-RHS literal).  The
@@ -3970,7 +3986,10 @@ fn test_range_proof_test_via_ct_print_full() {
     // values consistently).
     let events = doc["events"].as_array().expect("events array");
     let io_events: Vec<&serde_json::Value> = events.iter().filter(|e| e["kind"] == "io").collect();
-    assert_eq!(io_events.len(), 1);
+    // The violation, and the error that ends the recording.
+    assert_eq!(io_events.len(), 2);
+    assert_eq!(io_events[1]["io_kind"].as_str(), Some("Error"));
+    assert_eq!(io_events[1]["text"].as_str(), Some(error.as_str()));
     assert_eq!(io_events[0]["io_kind"].as_str(), Some("EvmEvent"));
     assert_eq!(
         io_events[0]["text"].as_str(),
@@ -3981,7 +4000,7 @@ fn test_range_proof_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(3), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(1),
+        Some(2),
         "io_events; counts={counts}"
     );
 

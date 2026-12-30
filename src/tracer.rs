@@ -761,10 +761,14 @@ impl CircomTracer {
             &symbols,
             &calculation,
         );
-        if let Err(err) = result {
-            let msg = format!("{err}");
-            tracer.finish_with_error("recorder_error", &msg)?;
-            return Err(err);
+        match result {
+            Ok(None) => {}
+            Ok(Some(failure)) => calculation.error = Some(failure),
+            Err(err) => {
+                let msg = format!("{err}");
+                tracer.finish_with_error("recorder_error", &msg)?;
+                return Err(err);
+            }
         }
 
         // Close the <toplevel> call that start() opened.
@@ -882,6 +886,9 @@ impl CircomTracer {
     /// per component. This walks the events of the main component in source
     /// order and goes into a sub-component where it is instantiated. Signal
     /// names are local to their component, as in the source.
+    ///
+    /// Returns the failed constraint that stopped the circuit when Circom's
+    /// calculator did not report it.
     fn emit_source_trace(
         &mut self,
         source_path: &Path,
@@ -890,7 +897,7 @@ impl CircomTracer {
         main_inputs: &[(String, Value)],
         symbols: &[SymbolEntry],
         calculation: &WitnessCalculation,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         // Register function metadata for each template *defined* in the
         // program, including templates from included files.  The function
         // table is what `ct print` surfaces.
@@ -917,14 +924,15 @@ impl CircomTracer {
                     Some((sym.name.clone(), value.clone()))
                 })
                 .collect();
-            return self.emit_legacy_flat(
+            self.emit_legacy_flat(
                 source_path,
                 &parse_signal_declarations(source_text),
                 &parse_signal_assignments(source_text),
                 &parse_template_definitions(source_text),
                 &parse_component_instances(source_text),
                 &values,
-            );
+            )?;
+            return Ok(None);
         };
 
         // Register a `TypeKind::Struct` for every declared bus type so
@@ -1135,10 +1143,14 @@ impl CircomTracer {
             component.events = std::mem::take(&mut result.events);
             self.emit_component(&result.components, 0, program, &template_fns);
         }
-        if let Some(Stop::Error(message)) = &result.stop {
-            return Err(eyre!("{message}"));
+        match result.stop {
+            Some(Stop::Error(message)) => Err(eyre!(message)),
+            Some(Stop::Violation(v)) if calculation.error.is_none() => Ok(Some(format!(
+                "Assert Failed.\nError in template {}: {}",
+                v.template, v.text
+            ))),
+            _ => Ok(None),
         }
-        Ok(())
     }
 
     /// Emit the call of one component, its events, and its return.
