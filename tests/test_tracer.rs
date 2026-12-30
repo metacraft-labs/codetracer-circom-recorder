@@ -823,6 +823,17 @@ fn record_failure_and_dump_full(
     (doc, source_path, format!("{error}"))
 }
 
+/// The messages of a recording without the one that says that the inputs were
+/// 0 or the values unchecked. Every recording made here has exactly one: no
+/// test in this file gives inputs.
+fn circuit_io_events(events: &[serde_json::Value]) -> Vec<&serde_json::Value> {
+    let io_events = events.iter().filter(|e| e["kind"] == "io");
+    let (notices, others): (Vec<_>, Vec<_>) =
+        io_events.partition(|e| e["metadata"] == "recorder_notice");
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    others
+}
+
 /// Decode the recording in `out_dir` with `ct-print --full --strip-paths`.
 fn dump_full(ct_print: &Path, out_dir: &Path) -> serde_json::Value {
     let ct_files = ct_files_in(out_dir);
@@ -1018,7 +1029,7 @@ fn test_control_flow_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(0),
+        Some(1),
         "io_events; counts={counts}"
     );
     assert_eq!(
@@ -1028,7 +1039,7 @@ fn test_control_flow_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 27, "events.len()");
+    assert_eq!(events.len(), 27 + 1, "events.len() + the notice");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence ----------------------------------------------
@@ -1213,12 +1224,12 @@ fn test_nested_template_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(4), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(0),
+        Some(1),
         "io_events; counts={counts}"
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 18, "events.len()");
+    assert_eq!(events.len(), 18 + 1, "events.len() + the notice");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call entry order -------------------------------------------
@@ -1381,12 +1392,12 @@ fn test_signal_hierarchy_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(4), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(0),
+        Some(1),
         "io_events; counts={counts}"
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 22, "events.len()");
+    assert_eq!(events.len(), 22 + 1, "events.len() + the notice");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence in nesting order ----------------------------
@@ -1550,7 +1561,7 @@ fn test_constraint_assert_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(0),
+        Some(1),
         "io_events; counts={counts}"
     );
     assert_eq!(
@@ -1560,7 +1571,7 @@ fn test_constraint_assert_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 16, "events.len()");
+    assert_eq!(events.len(), 16 + 1, "events.len() + the notice");
     assert_step_indices_monotonic(&doc);
 
     // ----- Exact step lines (in order) --------------------------------
@@ -1694,7 +1705,7 @@ fn test_for_loop_unroll_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(0),
+        Some(1),
         "io_events; counts={counts}"
     );
     assert_eq!(
@@ -1704,7 +1715,7 @@ fn test_for_loop_unroll_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 24, "events.len()");
+    assert_eq!(events.len(), 24 + 1, "events.len() + the notice");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence ----------------------------------------------
@@ -1830,7 +1841,7 @@ fn test_constraint_operators_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(0),
+        Some(1),
         "io_events; counts={counts}"
     );
     assert_eq!(
@@ -1840,7 +1851,7 @@ fn test_constraint_operators_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 20, "events.len()");
+    assert_eq!(events.len(), 20 + 1, "events.len() + the notice");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence ----------------------------------------------
@@ -1958,12 +1969,12 @@ fn test_wire_to_component_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(5), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(0),
+        Some(1),
         "io_events; counts={counts}"
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 29, "events.len()");
+    assert_eq!(events.len(), 29 + 1, "events.len() + the notice");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence in nesting order ----------------------------
@@ -2129,12 +2140,12 @@ fn test_circomlib_num2bits_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(0),
+        Some(1),
         "io_events; counts={counts}"
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 31, "events.len()");
+    assert_eq!(events.len(), 31 + 1, "events.len() + the notice");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence ----------------------------------------------
@@ -2278,7 +2289,7 @@ fn test_template_signal_args_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(0),
+        Some(1),
         "io_events; counts={counts}"
     );
     assert_eq!(
@@ -2288,7 +2299,7 @@ fn test_template_signal_args_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 16, "events.len()");
+    assert_eq!(events.len(), 16 + 1, "events.len() + the notice");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence ----------------------------------------------
@@ -2421,7 +2432,7 @@ fn test_signal_array_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(0),
+        Some(1),
         "io_events; counts={counts}"
     );
     assert_eq!(
@@ -2431,7 +2442,7 @@ fn test_signal_array_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 17, "events.len()");
+    assert_eq!(events.len(), 17 + 1, "events.len() + the notice");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence ----------------------------------------------
@@ -2543,7 +2554,7 @@ fn test_signal_kinds_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(0),
+        Some(1),
         "io_events; counts={counts}"
     );
     assert_eq!(
@@ -2553,7 +2564,7 @@ fn test_signal_kinds_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 11, "events.len()");
+    assert_eq!(events.len(), 11 + 1, "events.len() + the notice");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence ----------------------------------------------
@@ -2664,7 +2675,7 @@ fn test_function_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(0),
+        Some(1),
         "io_events; counts={counts}"
     );
     assert_eq!(
@@ -2674,7 +2685,7 @@ fn test_function_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 8, "events.len()");
+    assert_eq!(events.len(), 8 + 1, "events.len() + the notice");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence ----------------------------------------------
@@ -2768,7 +2779,7 @@ fn test_component_array_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(5), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(0),
+        Some(1),
         "io_events; counts={counts}"
     );
     assert_eq!(
@@ -2778,7 +2789,7 @@ fn test_component_array_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 36, "events.len()");
+    assert_eq!(events.len(), 36 + 1, "events.len() + the notice");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence — 1 parent + 3 sibling sub-components -------
@@ -2916,7 +2927,7 @@ fn test_circomlib_iszero_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(6), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(0),
+        Some(1),
         "io_events; counts={counts}"
     );
     assert_eq!(
@@ -2926,7 +2937,7 @@ fn test_circomlib_iszero_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 50, "events.len()");
+    assert_eq!(events.len(), 50 + 1, "events.len() + the notice");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence — parent + 4 sibling comparators ------------
@@ -3103,7 +3114,7 @@ fn test_var_vs_signal_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(0),
+        Some(1),
         "io_events; counts={counts}"
     );
     assert_eq!(
@@ -3113,7 +3124,7 @@ fn test_var_vs_signal_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 20, "events.len()");
+    assert_eq!(events.len(), 20 + 1, "events.len() + the notice");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence ----------------------------------------------
@@ -3218,7 +3229,7 @@ fn test_if_else_compile_time_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(4), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(0),
+        Some(1),
         "io_events; counts={counts}"
     );
     assert_eq!(
@@ -3228,7 +3239,7 @@ fn test_if_else_compile_time_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 26, "events.len()");
+    assert_eq!(events.len(), 26 + 1, "events.len() + the notice");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence — parent + 2 sibling Branches ---------------
@@ -3381,7 +3392,7 @@ fn test_bitwise_var_ops_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(0),
+        Some(1),
         "io_events; counts={counts}"
     );
     assert_eq!(
@@ -3391,7 +3402,7 @@ fn test_bitwise_var_ops_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 23, "events.len()");
+    assert_eq!(events.len(), 23 + 1, "events.len() + the notice");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence ----------------------------------------------
@@ -3495,7 +3506,7 @@ fn test_field_arithmetic_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(0),
+        Some(1),
         "io_events; counts={counts}"
     );
     assert_eq!(
@@ -3505,7 +3516,7 @@ fn test_field_arithmetic_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 15, "events.len()");
+    assert_eq!(events.len(), 15 + 1, "events.len() + the notice");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence ----------------------------------------------
@@ -3599,12 +3610,12 @@ fn test_public_signals_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(1),
+        Some(2),
         "io_events; counts={counts}"
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 12, "events.len()");
+    assert_eq!(events.len(), 12 + 1, "events.len() + the notice");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence ----------------------------------------------
@@ -3645,7 +3656,7 @@ fn test_public_signals_test_via_ct_print_full() {
     // the `component main` line).  Consumers that need to distinguish
     // public-signal annotations from `circom_log()` output split on
     // the leading `public_signals=` prefix.
-    let io_events: Vec<&serde_json::Value> = events.iter().filter(|e| e["kind"] == "io").collect();
+    let io_events = circuit_io_events(events);
     assert_eq!(io_events.len(), 1);
     assert_eq!(io_events[0]["io_kind"].as_str(), Some("EvmEvent"));
     assert_eq!(io_events[0]["text"].as_str(), Some("public_signals=a,b"),);
@@ -3728,7 +3739,7 @@ fn test_custom_template_test_via_ct_print_full() {
     // `custom_templates=XorGate` (the comma-joined ordered set of
     // template names declared with the `custom` modifier).
     let events = doc["events"].as_array().expect("events array");
-    let io_events: Vec<&serde_json::Value> = events.iter().filter(|e| e["kind"] == "io").collect();
+    let io_events = circuit_io_events(events);
     assert_eq!(io_events.len(), 1);
     assert_eq!(io_events[0]["io_kind"].as_str(), Some("EvmEvent"));
     assert_eq!(
@@ -3759,7 +3770,7 @@ fn test_custom_template_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(3), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(1),
+        Some(2),
         "io_events; counts={counts}"
     );
 
@@ -3896,7 +3907,7 @@ fn test_signal_tags_test_via_ct_print_full() {
     // bit_a → inner.a → Inner.a) so debugger consumers can verify
     // the chain end-to-end.
     let events = doc["events"].as_array().expect("events array");
-    let io_events: Vec<&serde_json::Value> = events.iter().filter(|e| e["kind"] == "io").collect();
+    let io_events = circuit_io_events(events);
     assert_eq!(io_events.len(), 1);
     assert_eq!(io_events[0]["io_kind"].as_str(), Some("EvmEvent"));
     assert_eq!(
@@ -3908,7 +3919,7 @@ fn test_signal_tags_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(3), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(1),
+        Some(2),
         "io_events; counts={counts}"
     );
 
@@ -3985,7 +3996,7 @@ fn test_range_proof_test_via_ct_print_full() {
     // computation (every default is 0 and the recurse propagates
     // values consistently).
     let events = doc["events"].as_array().expect("events array");
-    let io_events: Vec<&serde_json::Value> = events.iter().filter(|e| e["kind"] == "io").collect();
+    let io_events = circuit_io_events(events);
     // The violation, and the error that ends the recording.
     assert_eq!(io_events.len(), 2);
     assert_eq!(io_events[1]["io_kind"].as_str(), Some("Error"));
@@ -4000,7 +4011,7 @@ fn test_range_proof_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(3), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(2),
+        Some(3),
         "io_events; counts={counts}"
     );
 
@@ -4079,7 +4090,7 @@ fn test_multi_line_constraint_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(0),
+        Some(1),
         "io_events; counts={counts}"
     );
     assert_eq!(
@@ -4089,7 +4100,7 @@ fn test_multi_line_constraint_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 18, "events.len()");
+    assert_eq!(events.len(), 18 + 1, "events.len() + the notice");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence ----------------------------------------------
@@ -4201,7 +4212,7 @@ fn test_parallel_template_test_via_ct_print_full() {
     // comma-joined ordered set of template names declared with the
     // `parallel` modifier).
     let events = doc["events"].as_array().expect("events array");
-    let io_events: Vec<&serde_json::Value> = events.iter().filter(|e| e["kind"] == "io").collect();
+    let io_events = circuit_io_events(events);
     assert_eq!(io_events.len(), 1);
     assert_eq!(io_events[0]["io_kind"].as_str(), Some("EvmEvent"));
     assert_eq!(
@@ -4224,7 +4235,7 @@ fn test_parallel_template_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(1),
+        Some(2),
         "io_events; counts={counts}"
     );
     assert_eq!(
@@ -4233,7 +4244,7 @@ fn test_parallel_template_test_via_ct_print_full() {
         "values; counts={counts}"
     );
 
-    assert_eq!(events.len(), 17, "events.len()");
+    assert_eq!(events.len(), 17 + 1, "events.len() + the notice");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence ----------------------------------------------
@@ -4358,7 +4369,7 @@ fn test_anonymous_component_test_via_ct_print_full() {
     // template on different source lines so the calltrace surface
     // can render them distinctly.
     let events = doc["events"].as_array().expect("events array");
-    let io_events: Vec<&serde_json::Value> = events.iter().filter(|e| e["kind"] == "io").collect();
+    let io_events = circuit_io_events(events);
     assert_eq!(io_events.len(), 1);
     assert_eq!(io_events[0]["io_kind"].as_str(), Some("EvmEvent"));
     assert_eq!(
@@ -4392,7 +4403,7 @@ fn test_anonymous_component_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(1),
+        Some(2),
         "io_events; counts={counts}"
     );
     assert_eq!(
@@ -4401,7 +4412,7 @@ fn test_anonymous_component_test_via_ct_print_full() {
         "values; counts={counts}"
     );
 
-    assert_eq!(events.len(), 16, "events.len()");
+    assert_eq!(events.len(), 16 + 1, "events.len() + the notice");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence ----------------------------------------------
@@ -4521,7 +4532,7 @@ fn test_circomlib_poseidon_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(0),
+        Some(1),
         "io_events; counts={counts}"
     );
     assert_eq!(
@@ -4531,7 +4542,7 @@ fn test_circomlib_poseidon_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 36, "events.len()");
+    assert_eq!(events.len(), 36 + 1, "events.len() + the notice");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence ----------------------------------------------
@@ -4651,7 +4662,7 @@ fn test_pragma_version_test_via_ct_print_full() {
     // paths) are used so the surface stays stable across machines —
     // matching the `--strip-paths` ct-print convention.
     let events = doc["events"].as_array().expect("events array");
-    let io_events: Vec<&serde_json::Value> = events.iter().filter(|e| e["kind"] == "io").collect();
+    let io_events = circuit_io_events(events);
     assert_eq!(io_events.len(), 1);
     assert_eq!(io_events[0]["io_kind"].as_str(), Some("EvmEvent"));
     assert_eq!(
@@ -4673,7 +4684,7 @@ fn test_pragma_version_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(3), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(1),
+        Some(2),
         "io_events; counts={counts}"
     );
     assert_step_indices_monotonic(&doc);
@@ -4931,7 +4942,7 @@ fn test_bus_type_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(0),
+        Some(1),
         "io_events; counts={counts}"
     );
     assert_eq!(
@@ -4941,7 +4952,7 @@ fn test_bus_type_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 13, "events.len()");
+    assert_eq!(events.len(), 13 + 1, "events.len() + the notice");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence --------------------------------------------------
@@ -5191,7 +5202,7 @@ fn test_r1cs_xor_gate_test_via_ct_print_full() {
     assert_eq!(counts["calls"].as_u64(), Some(6), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(0),
+        Some(1),
         "io_events; counts={counts}"
     );
     assert_eq!(
@@ -5200,7 +5211,11 @@ fn test_r1cs_xor_gate_test_via_ct_print_full() {
         "values; counts={counts}"
     );
     let events = doc["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 62, "50 steps + 6 call_entry + 6 call_exit");
+    assert_eq!(
+        events.len(),
+        62 + 1,
+        "50 steps + 6 call_entry + 6 call_exit + the notice"
+    );
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence: the driver, then one XOR per truth-table row

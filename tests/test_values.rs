@@ -487,3 +487,48 @@ fn circoms_failure_is_kept_when_the_recorder_gives_up() {
     let values = value_texts(&doc, &["main", "main.a"]);
     assert!(values.contains(&"main.o=6".to_string()), "{values:?}");
 }
+
+#[test]
+fn a_recording_says_when_its_inputs_were_zero() {
+    let source = program("operator_edges_test.circom");
+    let zero = "No --input file was given, so every input signal was 0";
+    for given in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.json");
+        std::fs::write(&input, r#"{ "z": 0 }"#).unwrap();
+        let extra = ["--input", input.to_str().unwrap()];
+        let output = record(&source, dir.path(), if given { &extra } else { &[] });
+        assert!(output.status.success(), "{}", stderr(&output));
+        let doc = decode(dir.path());
+        let found = messages(&doc).iter().any(|m| m.contains(zero));
+        assert_eq!(found, !given, "{:?}", messages(&doc));
+    }
+}
+
+#[test]
+fn a_recording_says_when_its_values_were_not_checked() {
+    // Circom 2.1.5 does not run a main component without inputs, and a
+    // calculator that divides by zero leaves no witness.
+    let no_inputs = "pragma circom 2.0.0;\n\
+                    template M() {\n\
+                    signal output o;\n\
+                    o <== 4;\n\
+                    }\n\
+                    component main = M();\n";
+    let division = "pragma circom 2.0.0;\n\
+                    template M() {\n\
+                    signal input z;\n\
+                    signal output o;\n\
+                    o <-- 5 % z;\n\
+                    }\n\
+                    component main = M();\n";
+    for (text, input) in [(no_inputs, None), (division, Some(r#"{ "z": 0 }"#))] {
+        let (_, doc) = record_text(text, input);
+        let messages = messages(&doc);
+        let notice = "The recorded values are not checked against a witness";
+        assert!(
+            messages.iter().any(|m| m.contains(notice)),
+            "{text}{messages:?}"
+        );
+    }
+}

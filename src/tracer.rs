@@ -751,6 +751,9 @@ impl CircomTracer {
             error.push_str(&format!("\n{ZERO_INPUTS}"));
         }
         tracer.emit_circom_logs(&calculation.logs);
+        if zero_inputs {
+            tracer.emit_notice(ZERO_INPUTS);
+        }
 
         // -- 5. Emit trace events --------------------------------------------------------
         let result = tracer.emit_source_trace(
@@ -867,6 +870,16 @@ impl CircomTracer {
         );
         TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
         self.finish_trace()
+    }
+
+    /// Say something about the recording as a whole, inside it.
+    fn emit_notice(&mut self, text: &str) {
+        TraceWriter::register_special_event(
+            &mut *self.writer,
+            EventLogKind::EvmEvent,
+            "recorder_notice",
+            text,
+        );
     }
 
     fn emit_circom_logs(&mut self, logs: &[String]) {
@@ -1118,12 +1131,6 @@ impl CircomTracer {
                 .iter()
                 .skip(1)
                 .any(|v| *v != BigUint::ZERO);
-        if !calculated {
-            eprintln!(
-                "Warning: the main component has no inputs, and Circom's witness calculator \
-                 did not run it; the recorded values are not checked against a witness"
-            );
-        }
 
         // What Circom itself reported comes first in every message.
         let with_circoms = |message: &str| match &calculation.error {
@@ -1148,6 +1155,20 @@ impl CircomTracer {
                 return Err(with_circoms(&problem));
             }
         }
+        let unchecked = if !calculated {
+            Some("the main component has no inputs, and Circom's calculator did not run it")
+        } else if calculation.witness.is_empty() {
+            Some("Circom's calculator left none")
+        } else {
+            None
+        };
+        if let Some(reason) = unchecked {
+            let notice =
+                format!("The recorded values are not checked against a witness: {reason}.");
+            eprintln!("Warning: {notice}");
+            self.emit_notice(&notice);
+        }
+
         if let Some(component) = result.components.first_mut() {
             component.events = std::mem::take(&mut result.events);
             self.emit_component(&result.components, 0, program, &template_fns);
