@@ -260,33 +260,23 @@ fn components_in_loops_and_anonymous_components_match_circom() {
     );
 }
 
-/// The recorder evaluates the source itself. When its result differs from
-/// Circom's, it must not write the values. The compiler here is a script that
-/// compiles a slightly different circuit.
+/// Record a circuit with a compiler that compiles `other` in its place.
 #[cfg(unix)]
-#[test]
-fn values_that_differ_from_the_witness_are_refused() {
+fn record_with_other_compiler(text: &str, other: &str) -> (Output, Json) {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("sum.circom");
-    let text = "pragma circom 2.0.0;\n\
-                template Sum() {\n\
-                signal input a;\n\
-                signal output out;\n\
-                out <== a + 3;\n\
-                }\n\
-                component main = Sum();\n";
+    let source = dir.path().join("circuit.circom");
     std::fs::write(&source, text).unwrap();
-    let other = dir.path().join("other");
-    std::fs::create_dir(&other).unwrap();
-    std::fs::write(other.join("sum.circom"), text.replace("a + 3", "a + 4")).unwrap();
+    let other_dir = dir.path().join("other");
+    std::fs::create_dir(&other_dir).unwrap();
+    std::fs::write(other_dir.join("circuit.circom"), other).unwrap();
 
     let circom = std::env::var("CIRCOM_BIN").unwrap_or_else(|_| "circom".to_string());
     let script = dir.path().join("circom.sh");
     let command = format!(
-        "#!/bin/sh\nshift\nexec {circom} {}/sum.circom \"$@\"\n",
-        other.display()
+        "#!/bin/sh\nshift\nexec {circom} {}/circuit.circom \"$@\"\n",
+        other_dir.display()
     );
     std::fs::write(&script, command).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -300,13 +290,29 @@ fn values_that_differ_from_the_witness_are_refused() {
         .env("CIRCOM_BIN", &script)
         .output()
         .expect("run the recorder");
+    (output, decode(&out_dir))
+}
+
+/// The recorder evaluates the source itself. When its result differs from
+/// Circom's, it must not write the values.
+#[cfg(unix)]
+#[test]
+fn values_that_differ_from_the_witness_are_refused() {
+    let text = "pragma circom 2.0.0;\n\
+                template Sum() {\n\
+                signal input a;\n\
+                signal output out;\n\
+                out <== a + 3;\n\
+                }\n\
+                component main = Sum();\n";
+    let (output, doc) = record_with_other_compiler(text, &text.replace("a + 3", "a + 4"));
     let error = stderr(&output);
     assert!(!output.status.success(), "{error}");
     assert!(
         error.contains("`main.out` (line 5): the recorder computed 3, Circom 4"),
         "{error}"
     );
-    assert!(recorded_values(&decode(&out_dir), &[]).is_empty());
+    assert!(recorded_values(&doc, &[]).is_empty());
 }
 
 const INPUTS: &str = r#"{
@@ -420,4 +426,64 @@ fn a_failed_constraint_in_a_circuit_without_inputs_is_a_failure() {
     let messages = messages(&doc);
     let failure = messages.last().expect("a message");
     assert!(failure.contains("Assert Failed"), "{messages:?}");
+}
+
+/// Reads `never`, which has no value: Circom takes it as 0, and the recorder
+/// gives up there.
+const UNASSIGNED_OUTPUT: &str = "pragma circom 2.0.0;\n\
+    template A() {\n\
+    signal input x;\n\
+    signal output y;\n\
+    signal output never;\n\
+    y <== x + 3;\n\
+    }\n\
+    template M() {\n\
+    signal input z;\n\
+    signal output o;\n\
+    signal output q;\n\
+    component a = A();\n\
+    a.x <== z;\n\
+    o <== a.y;\n\
+    q <== a.never;\n\
+    o === z + 3;\n\
+    }\n\
+    component main = M();\n";
+
+#[cfg(unix)]
+#[test]
+fn values_before_the_recorder_gives_up_are_checked() {
+    let other = UNASSIGNED_OUTPUT
+        .replace("x + 3", "x + 4")
+        .replace("z + 3", "z + 4");
+    let (output, doc) = record_with_other_compiler(UNASSIGNED_OUTPUT, &other);
+    let error = stderr(&output);
+    assert!(!output.status.success(), "{error}");
+    assert!(
+        error.contains("`main.a.y` (line 6): the recorder computed 3, Circom 4"),
+        "{error}"
+    );
+    assert!(
+        error.contains("circuit.circom:15: a signal is read before it has a value"),
+        "{error}"
+    );
+    assert!(recorded_values(&doc, &[]).is_empty());
+}
+
+#[test]
+fn circoms_failure_is_kept_when_the_recorder_gives_up() {
+    let text = UNASSIGNED_OUTPUT.replace("o === z + 3", "o === 77");
+    let (output, doc) = record_text(&text, Some(r#"{ "z": 3 }"#));
+    let error = stderr(&output);
+    assert!(!output.status.success(), "{error}");
+    let messages = messages(&doc).join("\n");
+    for text in [&error, &messages] {
+        assert!(text.contains("Assert Failed"), "{text}");
+        assert!(text.contains("Error in template M_1 line: 16"), "{text}");
+        assert!(
+            text.contains("a signal is read before it has a value"),
+            "{text}"
+        );
+    }
+    let values = value_texts(&doc, &["main", "main.a"]);
+    assert!(values.contains(&"main.o=6".to_string()), "{values:?}");
 }

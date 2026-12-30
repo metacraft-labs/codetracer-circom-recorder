@@ -1125,26 +1125,35 @@ impl CircomTracer {
             );
         }
 
-        // An assertion ends a circuit in the witness calculator and here, or
-        // in neither. Without this, the recording could show steps that the
-        // calculator never reached.
-        // An evaluator that gave up is reported below, with its position.
-        let gave_up = matches!(result.stop, Some(Stop::Error(_)));
-        if calculated && !gave_up {
+        // What Circom itself reported comes first in every message.
+        let with_circoms = |message: &str| match &calculation.error {
+            Some(text) if !message.starts_with(text.as_str()) => eyre!("{text}\n{message}"),
+            _ => eyre!("{message}"),
+        };
+        let gave_up = match &result.stop {
+            Some(Stop::Error(message)) => Some(message),
+            _ => None,
+        };
+        if calculated {
+            // An assertion ends a circuit in the witness calculator and here,
+            // or in neither. Without this, the recording could show steps
+            // that the calculator never reached.
             if let Some(problem) = stop_mismatch(result.stop.as_ref(), calculation) {
-                return Err(eyre!(problem));
+                return Err(with_circoms(&problem));
             }
-            if let Some(problem) = value_mismatch(&result, symbols, &calculation.witness) {
-                return Err(eyre!(problem));
+            if let Some(mut problem) = value_mismatch(&result, symbols, &calculation.witness) {
+                if let Some(message) = gave_up {
+                    problem.push_str(&format!("\nThe recorder also gave up: {message}"));
+                }
+                return Err(with_circoms(&problem));
             }
         }
-
         if let Some(component) = result.components.first_mut() {
             component.events = std::mem::take(&mut result.events);
             self.emit_component(&result.components, 0, program, &template_fns);
         }
         match result.stop {
-            Some(Stop::Error(message)) => Err(eyre!(message)),
+            Some(Stop::Error(message)) => Err(with_circoms(&message)),
             Some(Stop::Violation(v)) if calculation.error.is_none() => Ok(Some(format!(
                 "Assert Failed.\nError in template {}: {}",
                 v.template, v.text
@@ -1509,7 +1518,12 @@ fn value_mismatch(
         .filter_map(|c| c.path.as_deref())
         .collect();
     let has_anonymous = result.components.iter().any(|c| c.path.is_none());
+    let gave_up = matches!(result.stop, Some(Stop::Error(_)));
     for (name, value) in &expected {
+        if gave_up {
+            // The signals after that place are missing for a known reason.
+            break;
+        }
         let known = name
             .rsplit_once('.')
             .is_some_and(|(p, _)| paths.contains(p));
