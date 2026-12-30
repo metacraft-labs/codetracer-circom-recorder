@@ -22,19 +22,22 @@ use crate::tracer::CircomTracer;
 /// and assignments, evaluates them, captures the trace, and writes a CTFS
 /// bundle to `out_dir`.
 pub fn record(source_path: &Path, out_dir: &Path, use_cpp: bool) -> Result<()> {
-    record_with_libs(source_path, out_dir, use_cpp, &[])
+    record_with_libs(source_path, out_dir, use_cpp, &[], None)
 }
 
 /// Like [`record`], with Circom `-l` library folders used both when
-/// compiling and when resolving `include`s.
+/// compiling and when resolving `include`s, and with the values of the
+/// input signals as JSON, in the format of snarkjs. Without them every
+/// input signal is 0.
 pub fn record_with_libs(
     source_path: &Path,
     out_dir: &Path,
     use_cpp: bool,
     libs: &[PathBuf],
+    inputs: Option<&str>,
 ) -> Result<()> {
     let source_code = std::fs::read_to_string(source_path)
         .with_context(|| format!("failed to read source file: {}", source_path.display()))?;
 
-    CircomTracer::trace_program_with_libs(source_path, &source_code, out_dir, use_cpp, libs)
+    CircomTracer::trace_program_with_libs(source_path, &source_code, out_dir, use_cpp, libs, inputs)
 }

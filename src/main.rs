@@ -124,6 +124,13 @@ struct RecordArgs {
     #[arg(short = 'b', long, default_value = "wasm")]
     backend: WitnessBackend,
 
+    /// JSON file with the values of the input signals, in the format of
+    /// snarkjs: `{ "a": "3", "b": ["1", "2"] }`.
+    ///
+    /// Without it every input signal is 0.
+    #[arg(short = 'i', long)]
+    input: Option<PathBuf>,
+
     /// Directory added to the Circom include search path, as `circom -l`.
     /// Repeat the flag for more than one folder. A relative include is
     /// resolved against the including file first, then these folders.
@@ -221,7 +228,20 @@ fn record(args: RecordArgs) -> Result<()> {
                 .with_context(|| format!("include library not found: {}", p.display()))
         })
         .collect::<Result<_>>()?;
-    codetracer_circom_recorder::recorder::record_with_libs(&source_path, &out_dir, use_cpp, &libs)?;
+    let inputs = args
+        .input
+        .map(|p| {
+            std::fs::read_to_string(&p)
+                .with_context(|| format!("failed to read input file: {}", p.display()))
+        })
+        .transpose()?;
+    codetracer_circom_recorder::recorder::record_with_libs(
+        &source_path,
+        &out_dir,
+        use_cpp,
+        &libs,
+        inputs.as_deref(),
+    )?;
 
     eprintln!("Trace files written to {}", out_dir.display());
 

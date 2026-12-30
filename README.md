@@ -32,13 +32,19 @@ cargo build
 #### Record a Circom circuit
 
 ```bash
-codetracer-circom-recorder record <file.circom> --out-dir <dir> [--backend wasm|cpp]
+codetracer-circom-recorder record <file.circom> --out-dir <dir> [--input <input.json>] [--backend wasm|cpp]
 ```
 
 Compiles the `.circom` source file, runs the generated witness
 calculator, captures the execution trace, and writes a CTFS trace
 bundle to `--out-dir`. The `--backend` flag selects the witness
 generation strategy (WASM by default, or C++ for native compilation).
+
+`--input` names a JSON file with the values of the circuit's input
+signals, in the format that Circom's witness calculator and snarkjs
+read: `{ "a": "3", "b": ["1", "2"] }`. Every input signal needs a value.
+Without `--input` every input signal is 0, and a correct circuit can
+fail its constraints; the recorder then says so.
 
 The recorder always writes traces in the canonical CodeTracer CTFS
 multi-stream format (a single `.ct` container plus
@@ -70,6 +76,9 @@ The recorder is structured around the following modules in `src/`:
 | `main.rs`             | CLI entry point (clap)                                                |
 | `recorder.rs`         | Top-level recording orchestration                                     |
 | `tracer.rs`           | Step-level trace capture during witness generation                    |
+| `evaluator.rs`        | Circom parser and evaluator                                           |
+| `field.rs`            | Arithmetic modulo the circuit's prime                                 |
+| `inputs.rs`           | Input signal values from a JSON file                                  |
 | `source_map.rs`       | Mapping between witness computation steps and Circom source locations |
 | `cpp_witness.rs`      | C++ witness generator integration                                     |
 | `signal_hierarchy.rs` | Hierarchical signal path resolution (e.g. `main.a.b[0]`)              |

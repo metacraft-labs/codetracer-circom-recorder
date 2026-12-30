@@ -26,6 +26,7 @@ use crate::evaluator::{
 };
 use crate::field::Field;
 use crate::includes::{self, SourceFile};
+use crate::inputs::parse_inputs;
 use crate::signal_hierarchy::SignalPath;
 
 /// Convert a wasmtime error to an eyre error.
@@ -135,6 +136,9 @@ struct WitnessRuntime {
     error_code: Option<i32>,
     error_text: String,
 }
+
+const ZERO_INPUTS: &str = "No --input file was given, so every input signal was 0. \
+                           A correct circuit can fail with these values.";
 
 /// The `exceptionHandler` code of a failed `===` or `assert`.
 const ASSERT_FAILED: i32 = 4;
@@ -601,12 +605,12 @@ impl CircomTracer {
     /// `ct print` (from `codetracer-trace-format-nim`) to convert the
     /// produced bundle to JSON or other text forms.
     pub fn trace_program(source_path: &Path, source_code: &str, out_dir: &Path) -> Result<()> {
-        Self::trace_program_with_backend(source_path, source_code, out_dir, false, &[])
+        Self::trace_program_with_backend(source_path, source_code, out_dir, false, &[], None)
     }
 
     /// Trace using the C++ witness generator backend (faster for large circuits).
     pub fn trace_program_cpp(source_path: &Path, source_code: &str, out_dir: &Path) -> Result<()> {
-        Self::trace_program_with_backend(source_path, source_code, out_dir, true, &[])
+        Self::trace_program_with_backend(source_path, source_code, out_dir, true, &[], None)
     }
 
     pub fn trace_program_with_libs(
@@ -615,8 +619,9 @@ impl CircomTracer {
         out_dir: &Path,
         use_cpp: bool,
         libs: &[std::path::PathBuf],
+        inputs: Option<&str>,
     ) -> Result<()> {
-        Self::trace_program_with_backend(source_path, source_code, out_dir, use_cpp, libs)
+        Self::trace_program_with_backend(source_path, source_code, out_dir, use_cpp, libs, inputs)
     }
 
     fn trace_program_with_backend(
@@ -625,6 +630,7 @@ impl CircomTracer {
         out_dir: &Path,
         use_cpp: bool,
         libs: &[std::path::PathBuf],
+        inputs: Option<&str>,
     ) -> Result<()> {
         // CTFS-only.  Pre-2026-05-08 the recorder accepted a format
         // parameter (`TraceEventsFileFormat::{Json,Binary,Ctfs}`) and the
@@ -683,13 +689,19 @@ impl CircomTracer {
                 return Err(err);
             }
         };
-        let main_inputs = match program.main_inputs() {
+        let main_inputs = match program.main_inputs(inputs) {
             Ok(inputs) => inputs,
-            Err(msg) => {
-                tracer.finish_with_error("recorder_error", &msg)?;
+            Err(err) => {
+                let msg = format!("{err:#}");
+                tracer.finish_with_error("input_error", &msg)?;
                 return Err(eyre!(msg));
             }
         };
+        let zero_inputs = inputs.is_none() && !main_inputs.is_empty();
+        if zero_inputs {
+            eprintln!("Warning: {ZERO_INPUTS}");
+        }
+        // The calculators take an array or a bus as one flat list.
         let witness_inputs: HashMap<String, Vec<String>> = main_inputs
             .iter()
             .map(|(name, value)| {
@@ -726,7 +738,7 @@ impl CircomTracer {
         } else {
             calculate_witness(&wasm_path, &witness_inputs)
         };
-        let calculation = calculation.unwrap_or_else(|err| WitnessCalculation {
+        let mut calculation = calculation.unwrap_or_else(|err| WitnessCalculation {
             witness: Vec::new(),
             logs: Vec::new(),
             error: Some(format!("{err}")),
@@ -735,6 +747,9 @@ impl CircomTracer {
             "Computed witness with {} elements",
             calculation.witness.len()
         );
+        if let (true, Some(error)) = (zero_inputs, &mut calculation.error) {
+            error.push_str(&format!("\n{ZERO_INPUTS}"));
+        }
         tracer.emit_circom_logs(&calculation.logs);
 
         // -- 5. Emit trace events --------------------------------------------------------
@@ -1350,18 +1365,23 @@ impl Program {
         }
     }
 
-    /// The input signals of the main component, all 0.
-    fn main_inputs(&self) -> Result<Vec<(String, Value)>, String> {
+    /// The input signals of the main component with their values from `json`,
+    /// or all 0 without it.
+    fn main_inputs(&self, json: Option<&str>) -> Result<Vec<(String, Value)>> {
         let Some(main) = &self.main else {
             return Ok(Vec::new());
         };
         let Some(template) = self.templates.get(&main.template) else {
-            return Err(format!("template `{}` not found", main.template));
+            return Err(eyre!("template `{}` not found", main.template));
         };
         let field = Field::default();
         let mut context = self.context(&field);
-        context.generic_args = eval_mod::evaluate_main_args(main, &context)?;
-        let shapes = eval_mod::template_inputs(template, &context)?;
+        context.generic_args =
+            eval_mod::evaluate_main_args(main, &context).map_err(|e| eyre!("{e}"))?;
+        let shapes = eval_mod::template_inputs(template, &context).map_err(|e| eyre!("{e}"))?;
+        if let Some(json) = json {
+            return parse_inputs(json, &shapes, &field);
+        }
         Ok(shapes
             .into_iter()
             .map(|(name, shape)| (name, zeros(&shape)))

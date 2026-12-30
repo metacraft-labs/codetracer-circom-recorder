@@ -9,6 +9,7 @@ pub mod cpp_witness;
 pub mod evaluator;
 pub mod field;
 pub mod includes;
+pub mod inputs;
 pub mod line_counts;
 pub mod recorder;
 pub mod signal_hierarchy;

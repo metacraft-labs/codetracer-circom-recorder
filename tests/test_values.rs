@@ -308,3 +308,57 @@ fn values_that_differ_from_the_witness_are_refused() {
     );
     assert!(recorded_values(&decode(&out_dir), &[]).is_empty());
 }
+
+const INPUTS: &str = r#"{
+    "a": [3, "-4", "340282366920938463463374607431768211456"],
+    "b": ["5", 6, "0x7"],
+    "d": 11
+}"#;
+
+#[test]
+fn inputs_come_from_the_given_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.json");
+    std::fs::write(&input, INPUTS).unwrap();
+    assert_values_match_circom(
+        &program("inputs_test.circom"),
+        INPUTS,
+        &["--input", input.to_str().unwrap()],
+        &["main", "main.dot"],
+    );
+}
+
+#[test]
+fn a_recording_without_given_inputs_says_that_they_are_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = record(&program("inputs_test.circom"), dir.path(), &[]);
+    assert!(!output.status.success(), "the circuit has no zero solution");
+    let error = stderr(&output);
+    assert!(error.contains("Assert Failed"), "{error}");
+    assert!(
+        error.contains("No --input file was given, so every input signal was 0"),
+        "{error}"
+    );
+    let doc = decode(dir.path());
+    let events = doc["events"].as_array().unwrap();
+    assert!(
+        events.iter().any(|e| e["kind"] == "io"
+            && e["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("every input signal was 0"))),
+        "the recording must say it too"
+    );
+}
+
+#[test]
+fn a_wrong_input_file_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.json");
+    std::fs::write(&input, r#"{"a": [1, 2, 3], "b": [1, 2, 3]}"#).unwrap();
+    let out_dir = dir.path().join("out");
+    let extra = ["--input", input.to_str().unwrap()];
+    let output = record(&program("inputs_test.circom"), &out_dir, &extra);
+    assert!(!output.status.success());
+    let error = stderr(&output);
+    assert!(error.contains("input signal `d` has no value"), "{error}");
+}
