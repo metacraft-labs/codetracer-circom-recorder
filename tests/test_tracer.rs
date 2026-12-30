@@ -849,6 +849,14 @@ fn observed_int_vars(doc: &serde_json::Value) -> Vec<(String, i64)> {
         for v in vars {
             let name = v["varname"].as_str().expect("varname str").to_string();
             let value = &v["value"];
+            if value["kind"] == "Sequence" {
+                // An array argument: one entry per element, `in[0]`, `in[1]`.
+                for (i, item) in value["elements"].as_array().unwrap().iter().enumerate() {
+                    let name = format!("{name}[{i}]");
+                    out.push((name.clone(), int_payload(&name, item)));
+                }
+                continue;
+            }
             assert_eq!(
                 value["kind"].as_str(),
                 Some("Int"),
@@ -2290,7 +2298,7 @@ fn test_template_signal_args_test_via_ct_print_full() {
     let args = call_entries[1]["args"].as_array().expect("Sum args");
     assert_eq!(args.len(), 1);
     assert_eq!(args[0]["varname"].as_str(), Some("in"));
-    assert_eq!(args[0]["value"]["i"].as_i64(), Some(0));
+    assert_eq!(int_elements(&args[0]["value"]), vec![0; 3]);
 
     // ----- Exact step lines (in order) --------------------------------
     // Lines: toplevel (1), `component main = Sum(3)` (32),
@@ -2315,7 +2323,9 @@ fn test_template_signal_args_test_via_ct_print_full() {
     assert_eq!(
         observed_int_vars(&doc),
         vec![
-            ("in".to_string(), 0),
+            ("in[0]".to_string(), 0),
+            ("in[1]".to_string(), 0),
+            ("in[2]".to_string(), 0),
             ("acc".to_string(), 0),
             ("i".to_string(), 0),
             ("acc".to_string(), 0),
@@ -2435,9 +2445,9 @@ fn test_signal_array_test_via_ct_print_full() {
     let args = call_entries[1]["args"].as_array().expect("VectorAdd args");
     assert_eq!(args.len(), 2);
     assert_eq!(args[0]["varname"].as_str(), Some("a"));
-    assert_eq!(args[0]["value"]["i"].as_i64(), Some(0));
+    assert_eq!(int_elements(&args[0]["value"]), vec![0; 4]);
     assert_eq!(args[1]["varname"].as_str(), Some("b"));
-    assert_eq!(args[1]["value"]["i"].as_i64(), Some(0));
+    assert_eq!(int_elements(&args[1]["value"]), vec![0; 4]);
 
     // ----- Exact step lines (in order) --------------------------------
     // Lines: toplevel (1), `component main = VectorAdd(4)` (31),
@@ -2458,8 +2468,14 @@ fn test_signal_array_test_via_ct_print_full() {
     assert_eq!(
         observed_int_vars(&doc),
         vec![
-            ("a".to_string(), 0),
-            ("b".to_string(), 0),
+            ("a[0]".to_string(), 0),
+            ("a[1]".to_string(), 0),
+            ("a[2]".to_string(), 0),
+            ("a[3]".to_string(), 0),
+            ("b[0]".to_string(), 0),
+            ("b[1]".to_string(), 0),
+            ("b[2]".to_string(), 0),
+            ("b[3]".to_string(), 0),
             ("i".to_string(), 0),
             ("c[0]".to_string(), 0),
             ("i".to_string(), 1),
@@ -2792,7 +2808,7 @@ fn test_component_array_test_via_ct_print_full() {
     let parent_args = call_entries[1]["args"].as_array().expect("UseSubs args");
     assert_eq!(parent_args.len(), 1);
     assert_eq!(parent_args[0]["varname"].as_str(), Some("in"));
-    assert_eq!(parent_args[0]["value"]["i"].as_i64(), Some(0));
+    assert_eq!(int_elements(&parent_args[0]["value"]), vec![0; 3]);
     for child in &call_entries[2..] {
         let args = child["args"].as_array().expect("Sum args");
         assert_eq!(args.len(), 1);
@@ -2812,7 +2828,9 @@ fn test_component_array_test_via_ct_print_full() {
     assert_eq!(
         observed_int_vars(&doc),
         vec![
-            ("in".to_string(), 0),
+            ("in[0]".to_string(), 0),
+            ("in[1]".to_string(), 0),
+            ("in[2]".to_string(), 0),
             // i=0
             ("i".to_string(), 0),
             ("x".to_string(), 0),
@@ -3506,8 +3524,9 @@ fn test_field_arithmetic_test_via_ct_print_full() {
     // `p = 1_000_003`, `a = p - 100 = 999_903`, `b = 250`.
     //   * sum_mod  = (a + b) % p = (1_000_153) % 1_000_003 = 150
     //   * diff_mod = ((b - a) % p + p) % p
-    //              = ((-999_653) % 1_000_003 + 1_000_003) % 1_000_003
-    //              = (-999_653 + 1_000_003) % 1_000_003 = 350
+    //     where `b - a` is the field element `prime - 999_653`, not a
+    //     negative number, so the result is 605_289 and not 350. Circom's
+    //     witness calculator has the same value.
     assert_eq!(
         observed_int_vars(&doc),
         vec![
@@ -3515,9 +3534,9 @@ fn test_field_arithmetic_test_via_ct_print_full() {
             ("a".to_string(), 999903),
             ("b".to_string(), 250),
             ("sum_mod".to_string(), 150),
-            ("diff_mod".to_string(), 350),
+            ("diff_mod".to_string(), 605289),
             ("sum_out".to_string(), 150),
-            ("diff_out".to_string(), 350),
+            ("diff_out".to_string(), 605289),
         ],
     );
 }
@@ -4223,7 +4242,7 @@ fn test_parallel_template_test_via_ct_print_full() {
     let args = call_entries[1]["args"].as_array().expect("BatchHash args");
     assert_eq!(args.len(), 1);
     assert_eq!(args[0]["varname"].as_str(), Some("in"));
-    assert_eq!(args[0]["value"]["i"].as_i64(), Some(0));
+    assert_eq!(int_elements(&args[0]["value"]), vec![0; 4]);
 
     // ----- Exact step lines (in order) --------------------------------
     // Lines: toplevel (1), `component main = BatchHash(4)` (30),
@@ -4249,7 +4268,10 @@ fn test_parallel_template_test_via_ct_print_full() {
     assert_eq!(
         observed_int_vars(&doc),
         vec![
-            ("in".to_string(), 0),
+            ("in[0]".to_string(), 0),
+            ("in[1]".to_string(), 0),
+            ("in[2]".to_string(), 0),
+            ("in[3]".to_string(), 0),
             ("i".to_string(), 0),
             ("out[0]".to_string(), 0),
             ("i".to_string(), 1),
@@ -4292,10 +4314,8 @@ fn test_anonymous_component_test_via_ct_print_full() {
     // frame; the anonymous `Doubler()` / `Tripler()` invocations
     // surface through the dedicated `anonymous_components` special
     // event below rather than through `call_entry` events because
-    // the recorder's structured evaluator does not recurse into the
-    // anonymous-component body — it treats the expression as an
-    // opaque assignment whose result value the witness calculator
-    // computes.
+    // the recording does not show the steps inside an anonymous
+    // component, only its result.
     let functions: Vec<&str> = doc["functions"]
         .as_array()
         .expect("functions array")
@@ -4417,9 +4437,8 @@ fn test_anonymous_component_test_via_ct_print_full() {
     //   * `in = 0` on the `component main` step (parent input arg).
     //   * `in = 0` on the `signal input in;` decl step inside the body.
     //   * `doubled = 0` on the inline-anonymous `<--` assignment line
-    //     (the recorder's structured evaluator does not recurse into
-    //     the anonymous Doubler body, so the value defaults to 0
-    //     rather than `2 * in = 0` computed inside the sub-template).
+    //     (`2 * in`; the recording has no call for the anonymous
+    //     Doubler).
     //   * `tripled = 0` on the second inline-anonymous `<--` line.
     //   * `out = 0` on the final sum.
     assert_eq!(
@@ -5029,6 +5048,13 @@ struct RecordedFrame {
     function: String,
     args: Vec<(String, i64)>,
     steps: Vec<(i64, Vec<(String, i64)>)>,
+}
+
+/// The numbers of an array value.
+fn int_elements(value: &serde_json::Value) -> Vec<i64> {
+    assert_eq!(value["kind"].as_str(), Some("Sequence"), "{value}");
+    let items = value["elements"].as_array().expect("Sequence.elements");
+    items.iter().map(|v| int_payload("element", v)).collect()
 }
 
 /// Decode an `Int` ValueRecord's payload, failing loudly on any other

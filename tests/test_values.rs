@@ -1,0 +1,261 @@
+//! Every signal value in a recording must be the value that Circom's own
+//! witness calculator computes, digit for digit.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use num_bigint::BigUint;
+use serde_json::Value as Json;
+
+fn program(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("test-programs/circom")
+        .join(name)
+}
+
+fn record(source: &Path, out_dir: &Path, extra: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_codetracer-circom-recorder"))
+        .arg("record")
+        .arg(source)
+        .arg("--out-dir")
+        .arg(out_dir)
+        .args(extra)
+        .output()
+        .expect("run the recorder")
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// The recording in `out_dir`, decoded with `ct-print --full`.
+fn decode(out_dir: &Path) -> Json {
+    let recording = std::fs::read_dir(out_dir)
+        .expect("output folder")
+        .map(|entry| entry.expect("entry").path())
+        .find(|path| path.extension().is_some_and(|e| e == "ct"))
+        .expect("a .ct file");
+    let ct_print = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../codetracer-trace-format-nim")
+        .join(format!("ct-print{}", std::env::consts::EXE_SUFFIX));
+    let output = Command::new(ct_print)
+        .arg("--full")
+        .arg(recording)
+        .output()
+        .expect("run ct-print");
+    assert!(output.status.success(), "{}", stderr(&output));
+    serde_json::from_slice(&output.stdout).expect("ct-print writes JSON")
+}
+
+/// Compile and run the circuit with Circom's own calculator: signal name (as
+/// in the `.sym` file, with `main.`) to value.
+fn circom_witness(source: &Path, input_json: &str) -> BTreeMap<String, BigUint> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let circom = std::env::var("CIRCOM_BIN").unwrap_or_else(|_| "circom".to_string());
+    let output = Command::new(circom)
+        .arg(source)
+        .args(["--wasm", "--sym", "--O0", "-o"])
+        .arg(dir.path())
+        .output()
+        .expect("run circom");
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let stem = source.file_stem().unwrap().to_str().unwrap();
+    let js = dir.path().join(format!("{stem}_js"));
+    let input = dir.path().join("input.json");
+    let witness = dir.path().join("witness.wtns");
+    std::fs::write(&input, input_json).unwrap();
+    let output = Command::new("node")
+        .arg(js.join("generate_witness.js"))
+        .arg(js.join(format!("{stem}.wasm")))
+        .args([&input, &witness])
+        .output()
+        .expect("run the witness calculator");
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    // 12 bytes of header; section 1 is the field, section 2 the values.
+    let data = std::fs::read(witness).unwrap();
+    let size = u32::from_le_bytes(data[24..28].try_into().unwrap()) as usize;
+    let values = &data[28 + size + 4 + 12..];
+    let sym = std::fs::read_to_string(dir.path().join(format!("{stem}.sym"))).unwrap();
+    sym.lines()
+        .map(|line| {
+            let parts: Vec<&str> = line.splitn(4, ',').collect();
+            let index: usize = parts[0].parse().unwrap();
+            let value = BigUint::from_bytes_le(&values[index * size..(index + 1) * size]);
+            (parts[3].to_string(), value)
+        })
+        .collect()
+}
+
+/// Every number in a decoded value, named as in the `.sym` file.
+fn leaves(name: &str, value: &Json, out: &mut Vec<(String, BigUint)>) {
+    match value["kind"].as_str() {
+        Some("Int") => {
+            let i = value["i"].as_i64().expect("Int.i");
+            let i = u64::try_from(i).unwrap_or_else(|_| panic!("`{name}` is negative: {i}"));
+            out.push((name.to_string(), BigUint::from(i)));
+        }
+        Some("Bool") => {
+            let bit = u8::from(value["text"] == "true");
+            out.push((name.to_string(), BigUint::from(bit)));
+        }
+        Some("BigInt") => {
+            assert_eq!(value["negative"], Json::Bool(false), "{value}");
+            let hex = value["b_hex"].as_str().expect("BigInt.b_hex");
+            let n = BigUint::parse_bytes(hex.as_bytes(), 16).expect("hex digits");
+            out.push((name.to_string(), n));
+        }
+        Some("Sequence") => {
+            for (i, item) in value["elements"].as_array().unwrap().iter().enumerate() {
+                leaves(&format!("{name}[{i}]"), item, out);
+            }
+        }
+        _ => panic!("`{name}` has an unexpected value: {value}"),
+    }
+}
+
+/// The components of a circuit. The compiler names
+/// anonymous ones `Template_<line>_<offset>`; the recording has no calls for
+/// them.
+fn component_paths(witness: &BTreeMap<String, BigUint>) -> Vec<String> {
+    let mut paths = BTreeSet::new();
+    for name in witness.keys() {
+        let segments: Vec<&str> = name.split('.').collect();
+        for end in 1..segments.len() {
+            paths.insert(segments[..end].join("."));
+        }
+    }
+    paths.into_iter().filter(|p| !is_anonymous(p)).collect()
+}
+
+fn is_anonymous(path: &str) -> bool {
+    path.split('.').any(|segment| {
+        let mut tail = segment.rsplit('_');
+        let number = |part: Option<&str>| {
+            part.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        };
+        number(tail.next()) && number(tail.next()) && tail.next().is_some()
+    })
+}
+
+/// Every value the recording gives to a name, under the component it belongs
+/// to. `calls` lists the components in the order of their calls.
+fn recorded_values(doc: &Json, calls: &[&str]) -> Vec<(String, BigUint)> {
+    let mut out = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut calls = calls.iter();
+    for event in doc["events"].as_array().expect("events") {
+        match event["kind"].as_str() {
+            Some("call_entry") if event["function"] == "<toplevel>" => {
+                stack.push("<toplevel>".to_string());
+            }
+            Some("call_entry") => {
+                let path = calls.next().expect("a component for every call");
+                stack.push(path.to_string());
+                for arg in event["args"].as_array().expect("args") {
+                    let name = format!("{path}.{}", arg["varname"].as_str().unwrap());
+                    leaves(&name, &arg["value"], &mut out);
+                }
+            }
+            Some("call_exit") => {
+                stack.pop().expect("an open call");
+            }
+            Some("step") => {
+                let path = stack.last().expect("a step inside a call");
+                for var in event["vars"].as_array().into_iter().flatten() {
+                    let name = format!("{path}.{}", var["varname"].as_str().unwrap());
+                    leaves(&name, &var["value"], &mut out);
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(calls.next().is_none(), "a component has no call");
+    out
+}
+
+/// Compare every signal of the circuit with Circom's witness. `calls` lists
+/// the components in the order of their calls.
+fn assert_values_match_circom(source: &Path, input_json: &str, extra: &[&str], calls: &[&str]) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let output = record(source, dir.path(), extra);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let witness = circom_witness(source, input_json);
+
+    let expected: BTreeSet<&str> = calls.iter().copied().collect();
+    let paths = component_paths(&witness);
+    let found: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
+    assert_eq!(found, expected, "components of the circuit");
+
+    let mut seen = BTreeSet::new();
+    let mut wrong = Vec::new();
+    for (name, value) in recorded_values(&decode(dir.path()), calls) {
+        if let Some(expected) = witness.get(&name) {
+            if *expected != value {
+                wrong.push(format!("{name}: recorded {value}, Circom has {expected}"));
+            }
+            seen.insert(name);
+        }
+    }
+    for name in witness.keys() {
+        if !seen.contains(name) && !is_anonymous(name) {
+            wrong.push(format!("{name}: not in the recording"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+const START: &str = r#"{ "start": 0 }"#;
+
+#[test]
+fn values_beyond_64_bits_match_circom() {
+    assert_values_match_circom(
+        &program("large_values_test.circom"),
+        START,
+        &[],
+        &["main", "main.cube"],
+    );
+}
+
+#[test]
+fn operator_order_and_assignment_forms_match_circom() {
+    assert_values_match_circom(
+        &program("operator_order_test.circom"),
+        START,
+        &[],
+        &["main"],
+    );
+}
+
+#[test]
+fn operators_at_the_edges_of_the_field_match_circom() {
+    assert_values_match_circom(
+        &program("operator_edges_test.circom"),
+        r#"{ "z": 0 }"#,
+        &[],
+        &["main"],
+    );
+}
+
+#[test]
+fn a_long_loop_runs_to_its_end() {
+    assert_values_match_circom(&program("long_loop_test.circom"), START, &[], &["main"]);
+}
+
+#[test]
+fn components_in_loops_and_anonymous_components_match_circom() {
+    assert_values_match_circom(
+        &program("nested_wiring_test.circom"),
+        START,
+        &[],
+        &[
+            "main",
+            "main.rows[0]",
+            "main.rows[1]",
+            "main.rows[2]",
+            "main.flag",
+        ],
+    );
+}

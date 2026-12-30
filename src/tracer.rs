@@ -8,7 +8,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 
-use codetracer_trace_types::{EventLogKind, FunctionId, Line, TypeKind, ValueRecord, NONE_VALUE};
+use codetracer_trace_types::{
+    EventLogKind, FunctionId, Line, TypeId, TypeKind, ValueRecord, NONE_VALUE,
+};
 use codetracer_trace_writer_nim::trace_writer::TraceWriter;
 use codetracer_trace_writer_nim::NimTraceWriter;
 
@@ -17,14 +19,14 @@ use eyre::{eyre, Context, Result};
 use num_bigint::BigUint;
 use wasmtime::{Caller, Engine, Func, Linker, Module, Store, Val};
 
-use crate::cpp_witness::{self, CompilerSourceMap};
+use crate::cpp_witness;
 use crate::evaluator::{
-    self as eval_mod, Bus as EBus, EvalContext, EvalEventKind, Function as EFunction,
-    Template as ETemplate,
+    self as eval_mod, Bus as EBus, Component, EvalContext, EvalEvent, EvalEventKind,
+    Function as EFunction, MainComponent, Stop, Template as ETemplate, Value,
 };
+use crate::field::Field;
 use crate::includes::{self, SourceFile};
-use crate::signal_hierarchy::{build_hierarchy, SignalPath};
-use crate::source_map::SourceMap;
+use crate::signal_hierarchy::SignalPath;
 
 /// Convert a wasmtime error to an eyre error.
 /// Wasmtime's Error type doesn't implement std::error::Error,
@@ -135,6 +137,9 @@ struct WitnessRuntime {
     error_text: String,
 }
 
+/// The `exceptionHandler` code of a failed `===` or `assert`.
+const ASSERT_FAILED: i32 = 4;
+
 /// Circom WASM `exceptionHandler` codes, matching the generated JS calculator.
 fn wasm_exception_label(code: i32) -> &'static str {
     match code {
@@ -149,6 +154,8 @@ fn wasm_exception_label(code: i32) -> &'static str {
 }
 
 struct WitnessCalculation {
+    /// Every signal value. After a failed assertion: the values computed
+    /// before it, and 0 for the rest.
     witness: Vec<BigUint>,
     logs: Vec<String>,
     error: Option<String>,
@@ -347,16 +354,48 @@ fn calculate_witness(
     }
     let prime = from_array32_le(&prime_arr);
     eprintln!("Circuit prime: {}", prime);
+    if prime != *Field::default().prime() {
+        // The evaluator computes modulo the bn128 prime.
+        return Err(eyre!("unsupported circuit prime {prime}"));
+    }
+
+    let read_witness = |store: &mut Store<WitnessRuntime>| -> Result<Vec<BigUint>> {
+        let mut witness = Vec::with_capacity(witness_size);
+        for i in 0..witness_size {
+            get_witness
+                .call(&mut *store, &[Val::I32(i as i32)], &mut [])
+                .map_err(wasm_err)?;
+            let mut arr = vec![0u32; n32];
+            for (j, limb) in arr.iter_mut().enumerate() {
+                let mut results = [Val::I32(0)];
+                read_shared_rw_memory
+                    .call(&mut *store, &[Val::I32(j as i32)], &mut results)
+                    .map_err(wasm_err)?;
+                *limb = results[0].unwrap_i32() as u32;
+            }
+            witness.push(from_array32_le(&arr));
+        }
+        Ok(witness)
+    };
+    let failed = |mut store: Store<WitnessRuntime>, e: wasmtime::Error| {
+        let is_assertion = store.data().error_code == Some(ASSERT_FAILED);
+        let msg = format!("{}", witness_trap_err(&store, e));
+        let witness = if is_assertion {
+            read_witness(&mut store)?
+        } else {
+            Vec::new()
+        };
+        let (logs, _, _) = take_witness_logs(store);
+        Ok(WitnessCalculation {
+            witness,
+            logs,
+            error: Some(msg.trim_end().to_string()),
+        })
+    };
 
     // Initialize the witness calculator.
     if let Err(e) = init.call(&mut store, &[Val::I32(0)], &mut []) {
-        let msg = format!("{}", witness_trap_err(&store, e));
-        let (logs, _, _) = take_witness_logs(store);
-        return Ok(WitnessCalculation {
-            witness: Vec::new(),
-            logs,
-            error: Some(msg.trim_end().to_string()),
-        });
+        return failed(store, e);
     }
 
     // Set input signals.
@@ -411,13 +450,7 @@ fn calculate_witness(
                 &[Val::I32(h_msb), Val::I32(h_lsb), Val::I32(i as i32)],
                 &mut [],
             ) {
-                let msg = format!("{}", witness_trap_err(&store, e));
-                let (logs, _, _) = take_witness_logs(store);
-                return Ok(WitnessCalculation {
-                    witness: Vec::new(),
-                    logs,
-                    error: Some(msg.trim_end().to_string()),
-                });
+                return failed(store, e);
             }
             input_counter += 1;
         }
@@ -431,38 +464,8 @@ fn calculate_witness(
         ));
     }
 
-    // Read witness values.
-    let mut witness = Vec::with_capacity(witness_size);
-    for i in 0..witness_size {
-        get_witness
-            .call(&mut store, &[Val::I32(i as i32)], &mut [])
-            .map_err(wasm_err)?;
-        let mut arr = vec![0u32; n32];
-        for j in 0..n32 {
-            let mut results = [Val::I32(0)];
-            read_shared_rw_memory
-                .call(&mut store, &[Val::I32(j as i32)], &mut results)
-                .map_err(wasm_err)?;
-            arr[j] = results[0].unwrap_i32() as u32;
-        }
-        witness.push(from_array32_le(&arr));
-    }
-
-    let (logs, error_code, error_text) = take_witness_logs(store);
-
-    if let Some(code) = error_code {
-        let text = if error_text.is_empty() {
-            wasm_exception_label(code).to_string()
-        } else {
-            error_text
-        };
-        return Ok(WitnessCalculation {
-            witness,
-            logs,
-            error: Some(text.trim_end().to_string()),
-        });
-    }
-
+    let witness = read_witness(&mut store)?;
+    let (logs, _, _) = take_witness_logs(store);
     Ok(WitnessCalculation {
         witness,
         logs,
@@ -548,14 +551,6 @@ struct ComponentInstance {
     /// nesting order — see
     /// `tests/test_tracer.rs::test_nested_template_test_three_deep_call_sequence`.
     parent_template: Option<String>,
-    /// Numeric template arguments captured from the instantiation site
-    /// (`component main = Num2Bits(4)` -> `vec![4]`).  Best-effort
-    /// integer-literal parsing; non-literal arguments (which Circom
-    /// evaluates at compile time) yield `0` so the trace still
-    /// produces *something* sensible.  This is what enables top-level
-    /// `Template(N)` parameterisation through the structured
-    /// evaluator's `generic_args` slot.
-    template_args: Vec<i64>,
 }
 
 /// A parsed template definition.
@@ -587,14 +582,10 @@ pub struct CircomTracer {
     field_type_id: Option<codetracer_trace_types::TypeId>,
     bool_type_id: Option<codetracer_trace_types::TypeId>,
     paths: LineCountedPaths,
-    /// Parse error raised when evaluation reaches a definition that
-    /// could not be parsed.
-    reached_error: Option<String>,
-    /// When the witness calculator failed an assertion, the template
-    /// instance prefix and source line of that assertion.
-    assert_stop: Option<(String, u32)>,
-    /// Set after the failing assertion line has been recorded.
-    stopped_after_assert: bool,
+    bus_type_ids: HashMap<String, TypeId>,
+    /// Set once a constraint or assertion that does not hold is recorded;
+    /// nothing after it is.
+    stopped: bool,
 }
 
 impl CircomTracer {
@@ -646,59 +637,10 @@ impl CircomTracer {
         // -- 1. Compile the Circom source --------------------------------------------------
         let compile_dir = tempfile::tempdir()
             .with_context(|| "failed to create temp dir for circom compilation")?;
-
-        let circom_bin = std::env::var("CIRCOM_BIN").unwrap_or_else(|_| "circom".to_string());
-
-        let mut compile_cmd = Command::new(&circom_bin);
-        compile_cmd
-            .arg(source_path)
-            .arg("--wasm")
-            .arg("--sym")
-            .arg("--O0") // Disable optimization to preserve all signals in the witness.
-            .arg("-o")
-            .arg(compile_dir.path());
-        for lib in libs {
-            compile_cmd.arg("-l").arg(lib);
-        }
-
-        // Also compile C++ output when using the C++ backend
-        if use_cpp {
-            compile_cmd.arg("--c");
-        }
-
-        // Request source map if the compiler supports it (forked circom)
-        compile_cmd.arg("--srcmap");
-
-        let compile_output = match compile_cmd.output() {
-            Ok(output) => output,
-            Err(err) => {
-                let msg = format!("failed to run circom compiler ('{circom_bin}'): {err}");
-                tracer.finish_with_error("circom_compile_error", &msg)?;
-                return Err(eyre!(msg));
-            }
-        };
-
-        if !compile_output.status.success() {
-            let stderr = String::from_utf8_lossy(&compile_output.stderr);
-            // If --srcmap failed (stock circom), retry without it
-            if stderr.contains("srcmap") || stderr.contains("unrecognized") {
-                eprintln!("Compiler doesn't support --srcmap, retrying without it");
-                return Self::trace_program_no_srcmap_with_tracer(
-                    tracer,
-                    source_path,
-                    source_code,
-                    out_dir,
-                    use_cpp,
-                    libs,
-                    source_files,
-                );
-            }
-            let stdout = String::from_utf8_lossy(&compile_output.stdout);
-            let msg = format!("circom compilation failed:\nstdout: {stdout}\nstderr: {stderr}");
+        if let Err(msg) = compile_circuit(source_path, compile_dir.path(), use_cpp, libs) {
             tracer.finish_with_error("circom_compile_error", &msg)?;
             return Err(eyre!(msg));
         }
-
         eprintln!("Circom compilation succeeded");
 
         // Find the generated files. The WASM goes into <stem>_js/<stem>.wasm.
@@ -706,51 +648,21 @@ impl CircomTracer {
             .file_stem()
             .ok_or_else(|| eyre!("source path has no file stem"))?
             .to_string_lossy();
-
         let wasm_path = compile_dir
             .path()
             .join(format!("{stem}_js"))
             .join(format!("{stem}.wasm"));
         let sym_path = compile_dir.path().join(format!("{stem}.sym"));
-        let srcmap_path = compile_dir.path().join(format!("{stem}.srcmap.json"));
-
-        if !wasm_path.exists() {
-            let msg = format!(
-                "circom did not produce expected WASM file: {}",
-                wasm_path.display()
-            );
-            tracer.finish_with_error("wasm_witness_error", &msg)?;
-            return Err(eyre!(msg));
-        }
-        if !sym_path.exists() {
-            let msg = format!(
-                "circom did not produce expected .sym file: {}",
-                sym_path.display()
-            );
-            tracer.finish_with_error("wasm_witness_error", &msg)?;
-            return Err(eyre!(msg));
-        }
-
-        // Load compiler source map if available
-        let compiler_srcmap = if srcmap_path.exists() {
-            match CompilerSourceMap::load(&srcmap_path) {
-                Ok(map) => {
-                    eprintln!(
-                        "Loaded compiler source map: {} entries, {} files",
-                        map.mappings.len(),
-                        map.files.len()
-                    );
-                    Some(map)
-                }
-                Err(e) => {
-                    eprintln!("Warning: failed to load source map: {e}");
-                    None
-                }
+        for (path, what) in [(&wasm_path, "WASM"), (&sym_path, ".sym")] {
+            if !path.exists() {
+                let msg = format!(
+                    "circom did not produce expected {what} file: {}",
+                    path.display()
+                );
+                tracer.finish_with_error("wasm_witness_error", &msg)?;
+                return Err(eyre!(msg));
             }
-        } else {
-            eprintln!("No compiler source map found (using heuristic mapping)");
-            None
-        };
+        }
 
         // -- 2. Parse the .sym file -------------------------------------------------------
         let symbols = match parse_sym_file(&sym_path) {
@@ -763,23 +675,33 @@ impl CircomTracer {
         };
         eprintln!("Parsed {} symbols from .sym file", symbols.len());
 
-        // -- 3. Prepare inputs ------------------------------------------------------------
-        // Only set inputs for the main component's template (not sub-component templates).
-        let signal_decls = parse_signal_declarations(source_code);
-        let main_template_name = find_main_template_name(source_code);
-        let main_template_args = find_main_template_args(source_code);
-        let main_input_decls =
-            find_template_input_decls(source_code, main_template_name.as_deref());
-        let main_bus_inputs =
-            find_template_input_bus_decls(source_code, main_template_name.as_deref());
-        let main_generic_params =
-            find_template_generic_params(source_code, main_template_name.as_deref());
-        let main_generic_env = bind_generic_args(&main_generic_params, &main_template_args);
-        let inputs = build_witness_inputs(&main_input_decls, &main_generic_env, &main_bus_inputs);
+        // -- 3. Parse the program and prepare the inputs ----------------------------------
+        let program = match Program::parse(&source_files) {
+            Ok(program) => program,
+            Err(err) => {
+                let msg = format!("{err}");
+                tracer.finish_with_error("recorder_error", &msg)?;
+                return Err(err);
+            }
+        };
+        let main_inputs = match program.main_inputs() {
+            Ok(inputs) => inputs,
+            Err(msg) => {
+                tracer.finish_with_error("recorder_error", &msg)?;
+                return Err(eyre!(msg));
+            }
+        };
+        let witness_inputs: HashMap<String, Vec<String>> = main_inputs
+            .iter()
+            .map(|(name, value)| {
+                let leaves = eval_mod::value_leaves(name, value);
+                let values = leaves.iter().map(|(_, v)| v.to_string()).collect();
+                (name.clone(), values)
+            })
+            .collect();
 
         // -- 4. Run the witness generator -------------------------------------------------
-        let witness_result = if use_cpp {
-            // C++ backend: compile and run the C++ witness generator
+        let calculation = if use_cpp {
             let binary = match cpp_witness::compile_cpp_witness(compile_dir.path(), &stem) {
                 Ok(binary) => binary,
                 Err(err) => {
@@ -790,105 +712,42 @@ impl CircomTracer {
             };
             let input_json = compile_dir.path().join("input.json");
             let wtns_path = compile_dir.path().join("witness.wtns");
-            if let Err(err) = cpp_witness::write_input_json(&input_json, &inputs) {
+            if let Err(err) = cpp_witness::write_input_json(&input_json, &witness_inputs) {
                 let msg = format!("failed to write C++ witness input JSON: {err}");
                 tracer.finish_with_error("cpp_witness_error", &msg)?;
                 return Err(eyre!(msg));
             }
-            match cpp_witness::run_cpp_witness(&binary, &input_json, &wtns_path) {
-                Ok(witness) => (
-                    WitnessCalculation {
-                        witness,
-                        logs: Vec::new(),
-                        error: None,
-                    },
-                    None,
-                ),
-                Err(err) => {
-                    let msg = format!("C++ witness generator failed: {err}");
-                    (
-                        WitnessCalculation {
-                            witness: Vec::new(),
-                            logs: Vec::new(),
-                            error: Some(msg.clone()),
-                        },
-                        Some(msg),
-                    )
-                }
-            }
+            cpp_witness::run_cpp_witness(&binary, &input_json, &wtns_path)
+                .map(|witness| WitnessCalculation {
+                    witness,
+                    logs: Vec::new(),
+                    error: None,
+                })
+                .map_err(|err| eyre!("C++ witness generator failed: {err}"))
         } else {
-            // WASM backend: use wasmtime
-            match calculate_witness(&wasm_path, &inputs) {
-                Ok(result) => {
-                    let err = result.error.clone();
-                    (result, err)
-                }
-                Err(err) => {
-                    let msg = format!("{err}");
-                    (
-                        WitnessCalculation {
-                            witness: Vec::new(),
-                            logs: Vec::new(),
-                            error: Some(msg.clone()),
-                        },
-                        Some(msg),
-                    )
-                }
-            }
+            calculate_witness(&wasm_path, &witness_inputs)
         };
-        let (witness_result, witness_error) = witness_result;
-        let WitnessCalculation { witness, logs, .. } = witness_result;
-        eprintln!("Computed witness with {} elements", witness.len());
-        tracer.emit_circom_logs(&logs);
+        let calculation = calculation.unwrap_or_else(|err| WitnessCalculation {
+            witness: Vec::new(),
+            logs: Vec::new(),
+            error: Some(format!("{err}")),
+        });
+        eprintln!(
+            "Computed witness with {} elements",
+            calculation.witness.len()
+        );
+        tracer.emit_circom_logs(&calculation.logs);
 
-        // -- 5. Map symbol names to values ------------------------------------------------
-        let mut values: HashMap<String, i64> = HashMap::new();
-        let mut full_name_values: Vec<(String, i64)> = Vec::new();
-        for sym in &symbols {
-            if sym.witness_index < witness.len() {
-                let val = &witness[sym.witness_index];
-                let val_i64 = bigint_to_i64(val);
-                values.insert(sym.name.clone(), val_i64);
-                full_name_values.push((sym.full_name.clone(), val_i64));
-            }
-        }
-
-        // Build the signal hierarchy for component-aware querying.
-        let hierarchy = build_hierarchy(&full_name_values);
-
-        eprintln!("Mapped {} signal values from witness", values.len());
-        let child_components = hierarchy.get_child_components(&["main"]);
-        if !child_components.is_empty() {
-            eprintln!(
-                "Signal hierarchy: main has {} sub-component(s): {:?}",
-                child_components.len(),
-                child_components
-            );
-        }
-        for (name, val) in &values {
-            let path = parse_signal_hierarchy(&format!("main.{name}"));
-            eprintln!("  {name} = {val} (depth={})", path.depth());
-        }
-
-        // -- 6. Parse source for trace event emission -------------------------------------
-        let source_map = SourceMap::from_source(source_path, source_code);
-        let assignments = parse_signal_assignments(source_code);
-        let templates = parse_template_definitions(source_code);
-        let component_instances = parse_component_instances(source_code);
-
-        // -- 7. Emit trace events --------------------------------------------------------
-        if let Err(err) = tracer.emit_source_trace(
+        // -- 5. Emit trace events --------------------------------------------------------
+        let result = tracer.emit_source_trace(
             source_path,
-            &source_map,
-            &signal_decls,
-            &assignments,
-            &templates,
-            &component_instances,
-            &values,
-            compiler_srcmap.as_ref(),
-            &source_files,
-            witness_error.as_deref(),
-        ) {
+            source_code,
+            &program,
+            &main_inputs,
+            &symbols,
+            &calculation,
+        );
+        if let Err(err) = result {
             let msg = format!("{err}");
             tracer.finish_with_error("recorder_error", &msg)?;
             return Err(err);
@@ -897,8 +756,8 @@ impl CircomTracer {
         // Close the <toplevel> call that start() opened.
         TraceWriter::register_return(&mut *tracer.writer, NONE_VALUE);
 
-        // -- 8. Finish writing -----------------------------------------------------------
-        if let Some(msg) = &witness_error {
+        // -- 6. Finish writing -----------------------------------------------------------
+        if let Some(msg) = &calculation.error {
             TraceWriter::register_special_event(
                 &mut *tracer.writer,
                 EventLogKind::Error,
@@ -908,7 +767,7 @@ impl CircomTracer {
         }
         tracer.finish_trace()?;
 
-        if let Some(msg) = witness_error {
+        if let Some(msg) = calculation.error {
             return Err(eyre!(msg));
         }
         Ok(())
@@ -935,9 +794,8 @@ impl CircomTracer {
             field_type_id: None,
             bool_type_id: None,
             paths: LineCountedPaths::default(),
-            reached_error: None,
-            assert_stop: None,
-            stopped_after_assert: false,
+            bus_type_ids: HashMap::new(),
+            stopped: false,
         };
 
         // The recording holds a copy of every source file the circuit
@@ -1004,342 +862,66 @@ impl CircomTracer {
         }
     }
 
-    /// Fallback when --srcmap is not supported by the compiler.
-    fn trace_program_no_srcmap_with_tracer(
-        mut tracer: CircomTracer,
-        source_path: &Path,
-        source_code: &str,
-        _out_dir: &Path,
-        use_cpp: bool,
-        libs: &[std::path::PathBuf],
-        source_files: Vec<SourceFile>,
-    ) -> Result<()> {
-        let compile_dir = tempfile::tempdir()
-            .with_context(|| "failed to create temp dir for circom compilation")?;
-
-        let circom_bin = std::env::var("CIRCOM_BIN").unwrap_or_else(|_| "circom".to_string());
-
-        let mut compile_cmd = Command::new(&circom_bin);
-        compile_cmd
-            .arg(source_path)
-            .arg("--wasm")
-            .arg("--sym")
-            .arg("--O0")
-            .arg("-o")
-            .arg(compile_dir.path());
-        for lib in libs {
-            compile_cmd.arg("-l").arg(lib);
-        }
-
-        if use_cpp {
-            compile_cmd.arg("--c");
-        }
-
-        let compile_output = match compile_cmd.output() {
-            Ok(output) => output,
-            Err(err) => {
-                let msg = format!("failed to run circom compiler ('{circom_bin}'): {err}");
-                tracer.finish_with_error("circom_compile_error", &msg)?;
-                return Err(eyre!(msg));
-            }
-        };
-
-        if !compile_output.status.success() {
-            let stderr = String::from_utf8_lossy(&compile_output.stderr);
-            let stdout = String::from_utf8_lossy(&compile_output.stdout);
-            let msg = format!("circom compilation failed:\nstdout: {stdout}\nstderr: {stderr}");
-            tracer.finish_with_error("circom_compile_error", &msg)?;
-            return Err(eyre!(msg));
-        }
-
-        let stem = source_path
-            .file_stem()
-            .ok_or_else(|| eyre!("source path has no file stem"))?
-            .to_string_lossy();
-
-        let wasm_path = compile_dir
-            .path()
-            .join(format!("{stem}_js"))
-            .join(format!("{stem}.wasm"));
-        let sym_path = compile_dir.path().join(format!("{stem}.sym"));
-
-        if !wasm_path.exists() {
-            let msg = format!(
-                "circom did not produce expected WASM file: {}",
-                wasm_path.display()
-            );
-            tracer.finish_with_error("wasm_witness_error", &msg)?;
-            return Err(eyre!(msg));
-        }
-
-        let symbols = match parse_sym_file(&sym_path) {
-            Ok(symbols) => symbols,
-            Err(err) => {
-                let msg = format!("failed to parse circom .sym witness map: {err}");
-                tracer.finish_with_error("wasm_witness_error", &msg)?;
-                return Err(eyre!(msg));
-            }
-        };
-        let signal_decls = parse_signal_declarations(source_code);
-        let main_template_name = find_main_template_name(source_code);
-        let main_template_args = find_main_template_args(source_code);
-        let main_input_decls =
-            find_template_input_decls(source_code, main_template_name.as_deref());
-        let main_bus_inputs =
-            find_template_input_bus_decls(source_code, main_template_name.as_deref());
-        let main_generic_params =
-            find_template_generic_params(source_code, main_template_name.as_deref());
-        let main_generic_env = bind_generic_args(&main_generic_params, &main_template_args);
-        let inputs = build_witness_inputs(&main_input_decls, &main_generic_env, &main_bus_inputs);
-
-        let witness_result = if use_cpp {
-            let binary = match cpp_witness::compile_cpp_witness(compile_dir.path(), &stem) {
-                Ok(binary) => binary,
-                Err(err) => {
-                    let msg = format!("C++ witness generator compilation failed: {err}");
-                    tracer.finish_with_error("cpp_witness_error", &msg)?;
-                    return Err(eyre!(msg));
-                }
-            };
-            let input_json = compile_dir.path().join("input.json");
-            let wtns_path = compile_dir.path().join("witness.wtns");
-            if let Err(err) = cpp_witness::write_input_json(&input_json, &inputs) {
-                let msg = format!("failed to write C++ witness input JSON: {err}");
-                tracer.finish_with_error("cpp_witness_error", &msg)?;
-                return Err(eyre!(msg));
-            }
-            match cpp_witness::run_cpp_witness(&binary, &input_json, &wtns_path) {
-                Ok(witness) => (
-                    WitnessCalculation {
-                        witness,
-                        logs: Vec::new(),
-                        error: None,
-                    },
-                    None,
-                ),
-                Err(err) => (
-                    WitnessCalculation {
-                        witness: Vec::new(),
-                        logs: Vec::new(),
-                        error: Some(format!("C++ witness generator failed: {err}")),
-                    },
-                    Some(format!("C++ witness generator failed: {err}")),
-                ),
-            }
-        } else {
-            match calculate_witness(&wasm_path, &inputs) {
-                Ok(result) => {
-                    let err = result.error.clone();
-                    (result, err)
-                }
-                Err(err) => (
-                    WitnessCalculation {
-                        witness: Vec::new(),
-                        logs: Vec::new(),
-                        error: Some(format!("{err}")),
-                    },
-                    Some(format!("{err}")),
-                ),
-            }
-        };
-        let (witness_result, witness_error) = witness_result;
-        let WitnessCalculation { witness, logs, .. } = witness_result;
-        tracer.emit_circom_logs(&logs);
-
-        let mut values: HashMap<String, i64> = HashMap::new();
-        let mut full_name_values: Vec<(String, i64)> = Vec::new();
-        for sym in &symbols {
-            if sym.witness_index < witness.len() {
-                let val = &witness[sym.witness_index];
-                let val_i64 = bigint_to_i64(val);
-                values.insert(sym.name.clone(), val_i64);
-                full_name_values.push((sym.full_name.clone(), val_i64));
-            }
-        }
-        let _hierarchy = build_hierarchy(&full_name_values);
-
-        let source_map = SourceMap::from_source(source_path, source_code);
-        let assignments = parse_signal_assignments(source_code);
-        let templates = parse_template_definitions(source_code);
-        let component_instances = parse_component_instances(source_code);
-
-        if let Err(err) = tracer.emit_source_trace(
-            source_path,
-            &source_map,
-            &signal_decls,
-            &assignments,
-            &templates,
-            &component_instances,
-            &values,
-            None,
-            &source_files,
-            witness_error.as_deref(),
-        ) {
-            let msg = format!("{err}");
-            tracer.finish_with_error("recorder_error", &msg)?;
-            return Err(err);
-        }
-
-        // Close the <toplevel> call that start() opened.
-        TraceWriter::register_return(&mut *tracer.writer, NONE_VALUE);
-
-        if let Some(msg) = &witness_error {
-            TraceWriter::register_special_event(
-                &mut *tracer.writer,
-                EventLogKind::Error,
-                "witness_error",
-                msg,
-            );
-        }
-        tracer.finish_trace()?;
-
-        if let Some(msg) = witness_error {
-            return Err(eyre!(msg));
-        }
-        Ok(())
-    }
-
     /// Emit trace events by evaluating the parsed Circom source.
     ///
-    /// 2026-05-13: this used to be a flat brace-tracking parser that
-    /// emitted *all* component calls first, then *all* signal-decl
-    /// steps, then *all* assignment steps, then *all* call-exits — and
-    /// took every signal value from the witness regardless of whether
-    /// the witness had been driven by user-visible inputs.  The result
-    /// was that circuits without `signal input` declarations surfaced
-    /// every output as 0, `for`/`if` body lines never produced step
-    /// events, `===` constraint-assertion lines were silently dropped,
-    /// and sub-template intermediate outputs were invisible.
-    ///
-    /// The new flow uses the structured `evaluator` module: parse each
-    /// template body into `Stmt`s, walk the main template in source
-    /// order, recurse into sub-component instantiations as
-    /// `ComponentEnter` events surface, and emit step / variable
-    /// events from the evaluator's per-line trace.  Sub-template
-    /// signal names are prefixed with their component path so the
-    /// trace surfaces `add5.y`, `inner.out`, etc. as the user-visible
-    /// signal names — and the values are the evaluator's
-    /// compile-time-folded results, not the witness's "every signal is
-    /// 0" output for inputless circuits.
-    #[allow(clippy::too_many_arguments)]
+    /// The evaluator runs the whole circuit once and returns a list of events
+    /// per component. This walks the events of the main component in source
+    /// order and goes into a sub-component where it is instantiated. Signal
+    /// names are local to their component, as in the source.
     fn emit_source_trace(
         &mut self,
         source_path: &Path,
-        _source_map: &SourceMap,
-        _signals: &[SignalDecl],
-        _assignments: &[SignalAssignment],
-        templates: &[TemplateDef],
-        component_instances: &[ComponentInstance],
-        values: &HashMap<String, i64>,
-        _compiler_srcmap: Option<&CompilerSourceMap>,
-        source_files: &[SourceFile],
-        witness_error: Option<&str>,
+        source_text: &str,
+        program: &Program,
+        main_inputs: &[(String, Value)],
+        symbols: &[SymbolEntry],
+        calculation: &WitnessCalculation,
     ) -> Result<()> {
-        let field_type_id = self.field_type_id.unwrap();
-        self.assert_stop = witness_error.and_then(parse_assert_stop);
-        self.stopped_after_assert = false;
-
-        // Parse every included file. A definition that cannot be parsed
-        // keeps its error and raises it only when evaluation reaches it.
-        let mut parsed_tmpls = Vec::new();
-        let mut parsed_fns = Vec::new();
-        let mut parsed_buses = Vec::new();
-        let files_to_parse: Vec<SourceFile> = if source_files.is_empty() {
-            vec![SourceFile {
-                path: source_path.to_path_buf(),
-                text: std::fs::read_to_string(source_path)
-                    .with_context(|| format!("failed to re-read {}", source_path.display()))?,
-            }]
-        } else {
-            source_files.to_vec()
-        };
-        for file in &files_to_parse {
-            let (tmpls, fns, buses) =
-                eval_mod::parse_program_in_file(&file.text, &file.path.display().to_string())
-                    .map_err(|e| eyre!("{e}"))?;
-            parsed_tmpls.extend(tmpls);
-            parsed_fns.extend(fns);
-            parsed_buses.extend(buses);
-        }
-
         // Register function metadata for each template *defined* in the
         // program, including templates from included files.  The function
         // table is what `ct print` surfaces.
         let mut template_fns: HashMap<String, FunctionId> = HashMap::new();
-        if parsed_tmpls.is_empty() {
-            for template in templates {
-                let fn_id = TraceWriter::ensure_function_id(
-                    &mut *self.writer,
-                    &template.name,
-                    source_path,
-                    Line(template.line as i64),
-                );
-                template_fns.insert(template.name.clone(), fn_id);
-            }
-        } else {
-            for template in &parsed_tmpls {
-                let file = if template.file.as_os_str().is_empty() {
-                    source_path
-                } else {
-                    template.file.as_path()
-                };
-                let fn_id = TraceWriter::ensure_function_id(
-                    &mut *self.writer,
-                    &template.name,
-                    file,
-                    Line(template.line as i64),
-                );
-                template_fns.insert(template.name.clone(), fn_id);
-            }
+        for name in &program.template_order {
+            let template = &program.templates[name];
+            let fn_id = TraceWriter::ensure_function_id(
+                &mut *self.writer,
+                &template.name,
+                &template.file,
+                Line(template.line as i64),
+            );
+            template_fns.insert(template.name.clone(), fn_id);
         }
 
-        // The `component main = X()` instance is the entry point.
-        // Without it there is no chain to evaluate; degrade to the
-        // legacy flat flow so circuits that lack a main component
-        // still produce *some* trace output.
-        let Some(main_inst) = component_instances
-            .iter()
-            .find(|c| c.parent_template.is_none())
-        else {
+        // Circom refuses a program without a main component, so there is
+        // always one unless this parser misses it. The steps then come from
+        // the witness and the source lines alone.
+        let Some(main) = &program.main else {
+            let values: HashMap<String, BigUint> = symbols
+                .iter()
+                .filter_map(|sym| {
+                    let value = calculation.witness.get(sym.witness_index)?;
+                    Some((sym.name.clone(), value.clone()))
+                })
+                .collect();
             return self.emit_legacy_flat(
                 source_path,
-                _signals,
-                _assignments,
-                templates,
-                component_instances,
-                values,
+                &parse_signal_declarations(source_text),
+                &parse_signal_assignments(source_text),
+                &parse_template_definitions(source_text),
+                &parse_component_instances(source_text),
+                &values,
             );
         };
 
-        let mut tmpl_map: HashMap<String, ETemplate> = HashMap::new();
-        for t in parsed_tmpls {
-            tmpl_map.insert(t.name.clone(), t);
-        }
-        let mut fns_map: HashMap<String, EFunction> = HashMap::new();
-        for f in parsed_fns {
-            fns_map.insert(f.name.clone(), f);
-        }
-        let mut bus_map: HashMap<String, EBus> = HashMap::new();
-        for b in parsed_buses {
-            bus_map.insert(b.name.clone(), b);
-        }
-
         // Register a `TypeKind::Struct` for every declared bus type so
-        // its `type_id` is stable and reusable across the trace.  Each
-        // bus is the recorder's first-ever Struct emission for Circom —
-        // pre-2.2 fixtures don't declare any composite types, so the
-        // map is empty for the entire test corpus apart from
-        // `bus_type_test.circom`.  The Nim FFI's `ensure_type_id` only
-        // takes (kind, lang_type) and doesn't propagate
-        // `TypeSpecificInfo::Struct { fields }` — the field-name list is
-        // implicit in the per-value CBOR encoding the `arg(...)` and
-        // `register_variable_with_full_value(...)` paths emit, so the
-        // reader reconstructs the typed shape directly from the
+        // its `type_id` is stable and reusable across the trace.  The Nim
+        // FFI's `ensure_type_id` only takes (kind, lang_type) and doesn't
+        // propagate `TypeSpecificInfo::Struct { fields }` — the reader
+        // reconstructs the shape from the
         // `ValueRecord::Struct { field_values, type_id }` payload.
-        let mut bus_type_ids: HashMap<String, codetracer_trace_types::TypeId> = HashMap::new();
-        for bus_name in bus_map.keys() {
+        for bus_name in program.buses.keys() {
             let id = TraceWriter::ensure_type_id(&mut *self.writer, TypeKind::Struct, bus_name);
-            bus_type_ids.insert(bus_name.clone(), id);
+            self.bus_type_ids.insert(bus_name.clone(), id);
         }
 
         // Register every parsed `function` in the recorder's function
@@ -1347,30 +929,19 @@ impl CircomTracer {
         // `functions` array — this is the standard convention for
         // distinguishing compile-time numeric helpers from
         // signal-bearing templates.
-        let mut function_fns: HashMap<String, FunctionId> = HashMap::new();
-        let source_code = files_to_parse
-            .first()
-            .map(|f| f.text.clone())
-            .unwrap_or_default();
-        for f in fns_map.values() {
-            let file = if f.file.as_os_str().is_empty() {
-                source_path
-            } else {
-                f.file.as_path()
-            };
-            let fn_id = TraceWriter::ensure_function_id(
+        for f in program.functions.values() {
+            TraceWriter::ensure_function_id(
                 &mut *self.writer,
                 &f.name,
-                file,
+                &f.file,
                 Line(f.line as i64),
             );
-            function_fns.insert(f.name.clone(), fn_id);
         }
 
         // ------------------------------------------------------------
         // Step 1 — main component step (visible at file scope).
         // ------------------------------------------------------------
-        TraceWriter::register_step(&mut *self.writer, source_path, Line(main_inst.line as i64));
+        TraceWriter::register_step(&mut *self.writer, &main.file, Line(main.line as i64));
 
         // Emit the `{public [...]}` annotation (if present on the
         // `component main` line) as a special event so debugger
@@ -1379,7 +950,8 @@ impl CircomTracer {
         // distinguishes this special event from `circom_log()` output
         // (which both use the EvmEvent kind, the only metadata channel
         // surfaced by `ct print --full`).
-        let public_inputs = find_main_public_signals(&source_code);
+        let source_code = program.source_code.as_str();
+        let public_inputs = find_main_public_signals(source_code);
         if !public_inputs.is_empty() {
             let content = format!("public_signals={}", public_inputs.join(","));
             TraceWriter::register_special_event(
@@ -1396,7 +968,7 @@ impl CircomTracer {
         // function-table view.  Content is
         // `custom_templates=NAME1,NAME2,...` (comma-joined in
         // declaration order).
-        let custom_templates = find_custom_templates(&source_code);
+        let custom_templates = find_custom_templates(source_code);
         if !custom_templates.is_empty() {
             let content = format!("custom_templates={}", custom_templates.join(","));
             TraceWriter::register_special_event(
@@ -1414,7 +986,7 @@ impl CircomTracer {
         // `signal_tags=name1:tag1,tag2;name2:tag3,...` — semicolons
         // separate per-signal records, the colon separates the
         // signal name from its comma-joined tag list.
-        let signal_tags = find_signal_tags(&source_code);
+        let signal_tags = find_signal_tags(source_code);
         if !signal_tags.is_empty() {
             let body = signal_tags
                 .iter()
@@ -1436,7 +1008,7 @@ impl CircomTracer {
         // the function-table view.  Content is
         // `parallel_templates=NAME1,NAME2,...` (comma-joined in
         // declaration order).
-        let parallel_templates = find_parallel_templates(&source_code);
+        let parallel_templates = find_parallel_templates(source_code);
         if !parallel_templates.is_empty() {
             let content = format!("parallel_templates={}", parallel_templates.join(","));
             TraceWriter::register_special_event(
@@ -1461,7 +1033,7 @@ impl CircomTracer {
         // least one external file via `include` whose pragma also
         // surfaces — single-file fixtures (the common case) skip the
         // event entirely so the surface stays minimal.
-        let pragma_versions = find_pragma_versions(source_path, &source_code);
+        let pragma_versions = find_pragma_versions(source_path, source_code);
         if pragma_versions.len() > 1 {
             let body = pragma_versions
                 .iter()
@@ -1486,7 +1058,7 @@ impl CircomTracer {
         // semicolons separate per-instance records, the colon
         // separates the recorder-assigned synthetic name from the
         // underlying template name.
-        let anonymous_components = find_anonymous_components(&source_code);
+        let anonymous_components = find_anonymous_components(source_code);
         if !anonymous_components.is_empty() {
             let body = anonymous_components
                 .iter()
@@ -1503,307 +1075,137 @@ impl CircomTracer {
         }
 
         // ------------------------------------------------------------
-        // Step 2 — main template's input signal values.  Today the
-        // recorder defaults all main inputs to 0 (no JSON wiring).
-        // The witness map (`values`) is the source of truth here.
+        // Step 2 — evaluate the circuit and emit what it did.
         // ------------------------------------------------------------
-        let main_input_values: HashMap<String, i64> =
-            if let Some(t) = tmpl_map.get(&main_inst.template_name) {
-                t.input_signals
-                    .iter()
-                    .map(|name| (name.clone(), values.get(name).copied().unwrap_or(0)))
-                    .collect()
-            } else {
-                HashMap::new()
-            };
-
-        // ------------------------------------------------------------
-        // Step 3 — emit call_entry for main, recurse, emit call_exit.
-        // ------------------------------------------------------------
-        let Some(&main_fn_id) = template_fns.get(&main_inst.template_name) else {
-            return self.emit_legacy_flat(
-                source_path,
-                _signals,
-                _assignments,
-                templates,
-                component_instances,
-                values,
-            );
+        let field = Field::default();
+        let mut context = program.context(&field);
+        context.generic_args =
+            eval_mod::evaluate_main_args(main, &context).map_err(|e| eyre!("{e}"))?;
+        context.input_signals = main_inputs.iter().cloned().collect();
+        let Some(template) = program.templates.get(&main.template) else {
+            return Err(eyre!("template `{}` not found", main.template));
         };
+        let mut result = eval_mod::evaluate_template(template, &context);
 
-        // Stage main's input signal arguments before register_call.
-        // Scalar `signal input` arguments come first (in source order),
-        // followed by bus-typed inputs (`input BusName() var;`) — each
-        // bus arg is emitted as a `ValueRecord::Struct` whose
-        // `field_values` mirror the bus's declared field order with
-        // each field defaulted to 0 (matching the witness calculator's
-        // default for unset inputs).  The recorder's first Struct
-        // emission for Circom — see the bus_type_test fixture.
-        if let Some(t) = tmpl_map.get(&main_inst.template_name) {
-            for input_name in &t.input_signals {
-                let v = main_input_values.get(input_name).copied().unwrap_or(0);
-                let value = ValueRecord::Int {
-                    i: v,
-                    type_id: field_type_id,
-                };
-                let _ = TraceWriter::arg(&mut *self.writer, input_name, value);
-            }
-            for (var_name, bus_type) in &t.input_buses {
-                let type_id = bus_type_ids.get(bus_type).copied().unwrap_or(field_type_id);
-                let field_values = if let Some(bus) = bus_map.get(bus_type) {
-                    bus.fields
-                        .iter()
-                        .map(|_| ValueRecord::Int {
-                            i: 0,
-                            type_id: field_type_id,
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let value = ValueRecord::Struct {
-                    field_values,
-                    type_id,
-                };
-                let _ = TraceWriter::arg(&mut *self.writer, var_name, value);
-            }
-        }
-        TraceWriter::register_call(&mut *self.writer, main_fn_id, vec![]);
-
-        if tmpl_map.contains_key(&main_inst.template_name) {
-            self.evaluate_and_emit(
-                source_path,
-                &main_inst.template_name,
-                "", // main has no name prefix for its signals
-                &main_input_values,
-                main_inst.template_args.clone(),
-                &tmpl_map,
-                &template_fns,
-                &fns_map,
-                &function_fns,
-                &bus_map,
+        // Circom 2.1.5 writes calculators that never run a main component
+        // without inputs. There is nothing to compare with then.
+        let calculated = !main_inputs.is_empty()
+            || calculation.error.is_some()
+            || calculation
+                .witness
+                .iter()
+                .skip(1)
+                .any(|v| *v != BigUint::ZERO);
+        if !calculated {
+            eprintln!(
+                "Warning: the main component has no inputs, and Circom's witness calculator \
+                 did not run it"
             );
         }
 
-        // Close the call_entry above for `main`.
-        TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
-
-        if let Some(err) = self.reached_error.take() {
-            return Err(eyre!("{err}"));
+        // An assertion ends a circuit in the witness calculator and here, or
+        // in neither. Without this, the recording could show steps that the
+        // calculator never reached.
+        // An evaluator that gave up is reported below, with its position.
+        let gave_up = matches!(result.stop, Some(Stop::Error(_)));
+        if calculated && !gave_up {
+            if let Some(problem) = stop_mismatch(result.stop.as_ref(), calculation) {
+                return Err(eyre!(problem));
+            }
         }
 
+        if let Some(component) = result.components.first_mut() {
+            component.events = std::mem::take(&mut result.events);
+            self.emit_component(&result.components, 0, program, &template_fns);
+        }
+        if let Some(Stop::Error(message)) = &result.stop {
+            return Err(eyre!("{message}"));
+        }
         Ok(())
     }
 
-    /// Recursively evaluate a template instantiation and emit trace
-    /// events for every step / variable / sub-component call.  Returns
-    /// the map of output-signal values (in the *unprefixed* sub-template
-    /// signal namespace) so the caller can resolve `comp.signal`
-    /// references.
-    ///
-    /// `signal_prefix` is the component path under which this template
-    /// is being called (e.g. `add5.`, `middle.inner.`).  Empty for the
-    /// outermost (main) frame.
-    #[allow(clippy::too_many_arguments, clippy::only_used_in_recursion)]
-    fn evaluate_and_emit(
+    /// Emit the call of one component, its events, and its return.
+    fn emit_component(
         &mut self,
-        source_path: &Path,
-        template_name: &str,
-        signal_prefix: &str,
-        input_signals: &HashMap<String, i64>,
-        generic_args: Vec<i64>,
-        tmpl_map: &HashMap<String, ETemplate>,
+        components: &[Component],
+        id: usize,
+        program: &Program,
         template_fns: &HashMap<String, FunctionId>,
-        fns_map: &HashMap<String, EFunction>,
-        function_fns: &HashMap<String, FunctionId>,
-        bus_map: &HashMap<String, EBus>,
-    ) -> HashMap<String, i64> {
-        let field_type_id = self.field_type_id.unwrap();
-        let Some(template) = tmpl_map.get(template_name) else {
-            return HashMap::new();
-        };
-        if let Some(err) = &template.parse_error {
-            self.reached_error = Some(err.clone());
-            return HashMap::new();
+    ) {
+        let component = &components[id];
+        let file = &program.templates[&component.template].file;
+        for name in &component.inputs {
+            let value = self.value_record(&component.signals[name]);
+            let _ = TraceWriter::arg(&mut *self.writer, name, value);
         }
-        if self.stopped_after_assert {
-            return HashMap::new();
-        }
-        let step_file: &Path = if template.file.as_os_str().is_empty() {
-            source_path
-        } else {
-            template.file.as_path()
-        };
-
-        // Pre-walk: collect wires per sub-component so we know each
-        // sub-component's input values *before* its call_entry fires.
-        // A wire is `comp.signal <== expr` (or `<--`); we evaluate the
-        // RHS in the parent's environment, with the inputs already
-        // bound and any prior var/signal updates applied.
-        //
-        // Pre-evaluating the parent body to harvest wires would
-        // double-evaluate, so we instead run the evaluator end-to-end
-        // and *replay* its event stream into the writer.  When a
-        // ComponentEnter event fires we look ahead through the
-        // evaluator stream for the sub-component's wires to compute
-        // its input values.
-
-        let ctx = EvalContext {
-            templates: tmpl_map,
-            input_signals: input_signals.clone(),
-            generic_args,
-            functions: fns_map,
-            buses: bus_map,
-        };
-        let result = eval_mod::evaluate_template(template, &ctx);
-
-        // Build a per-component wire map by scanning the evaluator
-        // events that follow each ComponentEnter — the next
-        // ComponentEnter (or end of stream) terminates that
-        // component's wire set.
-        //
-        // We then emit events in source order, recursing into
-        // sub-components when we hit their ComponentEnter event.
-        let events = &result.events;
-
-        // Pre-compute per-component input values from the Wire events
-        // anywhere in the stream (wires can appear after the
-        // ComponentEnter line).  A wire's `value` field is already the
-        // RHS evaluated in the parent's env (see Stmt::Assign in the
-        // evaluator), so we just collect them here.
-        let mut comp_inputs: HashMap<String, HashMap<String, i64>> = HashMap::new();
-        for ev in events {
-            if let EvalEventKind::Wire {
-                comp_name,
-                signal_name,
-                value,
-            } = &ev.kind
-            {
-                comp_inputs
-                    .entry(comp_name.clone())
-                    .or_default()
-                    .insert(signal_name.clone(), *value);
-            }
-        }
-
-        // Per-component output map, populated as sub-components
-        // finish.  Used to resolve `comp.signal` reads if the
-        // evaluator's lookahead misses them.
-        let mut comp_outputs: HashMap<String, HashMap<String, i64>> = HashMap::new();
-
-        for ev in events {
-            if self.stopped_after_assert {
+        TraceWriter::register_call(&mut *self.writer, template_fns[&component.template], vec![]);
+        for EvalEvent { line, kind } in &component.events {
+            if self.stopped {
                 break;
             }
-            match &ev.kind {
-                EvalEventKind::Step => {
-                    TraceWriter::register_step(&mut *self.writer, step_file, Line(ev.line as i64));
-                }
+            match kind {
+                EvalEventKind::Step => self.step(file, *line),
                 EvalEventKind::Variable {
                     name,
                     value,
                     is_bool,
                 } => {
-                    TraceWriter::register_step(&mut *self.writer, step_file, Line(ev.line as i64));
-                    // Emit unprefixed local names inside each template's own call
-                    // frame so Flow badges match source identifiers cleanly, input
-                    // signals aren't duplicated with `arg(...)`, and Value Origin
-                    // can resolve RHS identifier chains natively.
-                    let printable = name.clone();
-                    let _ = signal_prefix;
-                    let value_record = if *is_bool {
+                    self.step(file, *line);
+                    let record = if *is_bool {
                         ValueRecord::Bool {
-                            b: *value != 0,
+                            b: Field::is_true(value),
                             type_id: self.bool_type_id.unwrap(),
                         }
                     } else {
-                        ValueRecord::Int {
-                            i: *value,
-                            type_id: field_type_id,
-                        }
+                        number_record(value, self.field_type_id.unwrap())
                     };
-                    TraceWriter::register_variable_with_full_value(
-                        &mut *self.writer,
-                        &printable,
-                        value_record,
-                    );
+                    TraceWriter::register_variable_with_full_value(&mut *self.writer, name, record);
                 }
-                EvalEventKind::Wire { .. } => {
-                    // Wire events are bookkeeping only — the
-                    // accompanying Variable event (emitted from the
-                    // evaluator on the same line) carries the user-
-                    // visible step + variable for the parent frame.
-                }
-                EvalEventKind::ConstraintViolation { text, .. } => {
-                    // Surface the violation concisely as a tagged special event.
+                EvalEventKind::ConstraintViolation { text } => {
                     TraceWriter::register_special_event(
                         &mut *self.writer,
                         EventLogKind::EvmEvent,
                         "constraint_violation",
                         text,
                     );
+                    self.stopped = true;
                 }
-                EvalEventKind::ComponentEnter {
-                    comp_name,
-                    template: child_template,
-                    args,
-                } => {
-                    // Step at the component-decl line, in the parent file.
-                    TraceWriter::register_step(&mut *self.writer, step_file, Line(ev.line as i64));
-                    let Some(&child_fn_id) = template_fns.get(child_template) else {
-                        continue;
-                    };
-                    let child_inputs = comp_inputs.remove(comp_name).unwrap_or_default();
-                    if let Some(child_tmpl) = tmpl_map.get(child_template) {
-                        for input_name in &child_tmpl.input_signals {
-                            let v = child_inputs.get(input_name).copied().unwrap_or(0);
-                            let value = ValueRecord::Int {
-                                i: v,
-                                type_id: field_type_id,
-                            };
-                            let _ = TraceWriter::arg(&mut *self.writer, input_name, value);
-                        }
+                EvalEventKind::ComponentEnter { component: child } => {
+                    self.step(file, *line);
+                    // A component that never got its inputs, because the
+                    // circuit stopped before, did not run.
+                    if components[*child].started {
+                        self.emit_component(components, *child, program, template_fns);
                     }
-                    TraceWriter::register_call(&mut *self.writer, child_fn_id, vec![]);
-
-                    // Recurse with a *single-level* signal prefix —
-                    // every recorder consumer (calltrace pane, locals
-                    // pane) names sub-template signals relative to
-                    // their immediate parent, e.g. `inner.out` rather
-                    // than `middle.inner.out`.  Accumulating the full
-                    // path makes signal names balloon and breaks
-                    // round-trips with `.sym` lookups.
-                    let child_prefix = format!("{comp_name}.");
-                    let outputs = self.evaluate_and_emit(
-                        source_path,
-                        child_template,
-                        &child_prefix,
-                        &child_inputs,
-                        args.clone(),
-                        tmpl_map,
-                        template_fns,
-                        fns_map,
-                        function_fns,
-                        bus_map,
-                    );
-                    comp_outputs.insert(comp_name.clone(), outputs);
-
-                    TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
-                    if self.stopped_after_assert {
-                        break;
-                    }
-                }
-            }
-            if let Some((ref tmpl, line)) = self.assert_stop {
-                if (template_name == tmpl || tmpl.starts_with(&format!("{template_name}_")))
-                    && ev.line == line
-                {
-                    self.stopped_after_assert = true;
                 }
             }
         }
+        TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
+    }
 
-        result.outputs
+    fn step(&mut self, file: &Path, line: u32) {
+        TraceWriter::register_step(&mut *self.writer, file, Line(line as i64));
+    }
+
+    /// A signal value for the recording: a number, a bus as a struct, or an
+    /// array.
+    fn value_record(&mut self, value: &Value) -> ValueRecord {
+        let field_type_id = self.field_type_id.unwrap();
+        match value {
+            Value::Int(n) => number_record(n, field_type_id),
+            Value::Bus { bus, fields } => ValueRecord::Struct {
+                field_values: fields.iter().map(|(_, v)| self.value_record(v)).collect(),
+                type_id: self.bus_type_ids.get(bus).copied().unwrap_or(field_type_id),
+            },
+            Value::Array(items) => ValueRecord::Sequence {
+                elements: items.iter().map(|v| self.value_record(v)).collect(),
+                is_slice: false,
+                type_id: TraceWriter::ensure_type_id(&mut *self.writer, TypeKind::Array, "field[]"),
+            },
+            Value::Unset | Value::Tuple(_) | Value::EmptyComponent | Value::Component(_) => {
+                NONE_VALUE
+            }
+        }
     }
 
     /// Legacy fallback flow used when the structured evaluator can't
@@ -1819,7 +1221,7 @@ impl CircomTracer {
         assignments: &[SignalAssignment],
         templates: &[TemplateDef],
         component_instances: &[ComponentInstance],
-        values: &HashMap<String, i64>,
+        values: &HashMap<String, BigUint>,
     ) -> Result<()> {
         let field_type_id = self.field_type_id.unwrap();
         let mut template_fns: HashMap<String, FunctionId> = HashMap::new();
@@ -1859,10 +1261,7 @@ impl CircomTracer {
                 };
                 let value = values
                     .get(&lookup_key)
-                    .map(|&val| ValueRecord::Int {
-                        i: val,
-                        type_id: field_type_id,
-                    })
+                    .map(|val| number_record(val, field_type_id))
                     .unwrap_or(NONE_VALUE);
                 let _ = TraceWriter::arg(&mut *self.writer, input_name, value);
             }
@@ -1875,11 +1274,8 @@ impl CircomTracer {
         }
         for assign in assignments {
             TraceWriter::register_step(&mut *self.writer, source_path, Line(assign.line as i64));
-            if let Some(&val) = values.get(&assign.target) {
-                let value = ValueRecord::Int {
-                    i: val,
-                    type_id: field_type_id,
-                };
+            if let Some(val) = values.get(&assign.target) {
+                let value = number_record(val, field_type_id);
                 TraceWriter::register_variable_with_full_value(
                     &mut *self.writer,
                     &assign.target,
@@ -1895,29 +1291,170 @@ impl CircomTracer {
     }
 }
 
-/// Convert a BigUint witness value to i64 for trace output.
-fn bigint_to_i64(val: &BigUint) -> i64 {
-    let bytes = val.to_bytes_le();
-    if bytes.len() <= 8 {
-        let mut buf = [0u8; 8];
-        buf[..bytes.len()].copy_from_slice(&bytes);
-        let raw = u64::from_le_bytes(buf);
-        if raw <= i64::MAX as u64 {
-            raw as i64
-        } else {
-            0
+/// The definitions of a program and its included files.
+struct Program {
+    /// Text of the entry file.
+    source_code: String,
+    templates: HashMap<String, ETemplate>,
+    /// Template names in definition order.
+    template_order: Vec<String>,
+    functions: HashMap<String, EFunction>,
+    buses: HashMap<String, EBus>,
+    main: Option<MainComponent>,
+}
+
+impl Program {
+    /// Parse every source file. A template or function that cannot be parsed
+    /// keeps its error and raises it only when evaluation reaches it.
+    fn parse(files: &[SourceFile]) -> Result<Self> {
+        let mut program = Program {
+            source_code: files.first().map(|f| f.text.clone()).unwrap_or_default(),
+            templates: HashMap::new(),
+            template_order: Vec::new(),
+            functions: HashMap::new(),
+            buses: HashMap::new(),
+            main: None,
+        };
+        for file in files {
+            let name = file.path.display().to_string();
+            let (templates, functions, buses) =
+                eval_mod::parse_program_in_file(&file.text, &name).map_err(|e| eyre!("{e}"))?;
+            for t in templates {
+                program.template_order.push(t.name.clone());
+                program.templates.insert(t.name.clone(), t);
+            }
+            program
+                .functions
+                .extend(functions.into_iter().map(|f| (f.name.clone(), f)));
+            program
+                .buses
+                .extend(buses.into_iter().map(|b| (b.name.clone(), b)));
+            if program.main.is_none() {
+                program.main =
+                    eval_mod::parse_main_component(&file.text, &name).map_err(|e| eyre!("{e}"))?;
+            }
         }
-    } else if bytes[8..].iter().all(|&b| b == 0) {
-        let mut buf = [0u8; 8];
-        buf.copy_from_slice(&bytes[..8]);
-        let raw = u64::from_le_bytes(buf);
-        if raw <= i64::MAX as u64 {
-            raw as i64
-        } else {
-            0
+        Ok(program)
+    }
+
+    fn context<'a>(&'a self, field: &'a Field) -> EvalContext<'a> {
+        EvalContext {
+            templates: &self.templates,
+            input_signals: HashMap::new(),
+            generic_args: Vec::new(),
+            functions: &self.functions,
+            buses: &self.buses,
+            field,
         }
-    } else {
-        0
+    }
+
+    /// The input signals of the main component, all 0.
+    fn main_inputs(&self) -> Result<Vec<(String, Value)>, String> {
+        let Some(main) = &self.main else {
+            return Ok(Vec::new());
+        };
+        let Some(template) = self.templates.get(&main.template) else {
+            return Err(format!("template `{}` not found", main.template));
+        };
+        let field = Field::default();
+        let mut context = self.context(&field);
+        context.generic_args = eval_mod::evaluate_main_args(main, &context)?;
+        let shapes = eval_mod::template_inputs(template, &context)?;
+        Ok(shapes
+            .into_iter()
+            .map(|(name, shape)| (name, zeros(&shape)))
+            .collect())
+    }
+}
+
+/// A value of the same shape with 0 in every place.
+fn zeros(shape: &Value) -> Value {
+    match shape {
+        Value::Array(items) => Value::Array(items.iter().map(zeros).collect()),
+        Value::Bus { bus, fields } => Value::Bus {
+            bus: bus.clone(),
+            fields: fields.iter().map(|(n, v)| (n.clone(), zeros(v))).collect(),
+        },
+        _ => Value::Int(BigUint::ZERO),
+    }
+}
+
+/// A field element for the recording. Values beyond `i64` become a `BigInt`
+/// with every digit.
+fn number_record(value: &BigUint, type_id: TypeId) -> ValueRecord {
+    match i64::try_from(value) {
+        Ok(i) => ValueRecord::Int { i, type_id },
+        Err(_) => ValueRecord::BigInt {
+            b: value.to_bytes_be(),
+            negative: false,
+            type_id,
+        },
+    }
+}
+
+/// Compile the circuit, with a source map when the compiler can write one.
+fn compile_circuit(
+    source_path: &Path,
+    out_dir: &Path,
+    use_cpp: bool,
+    libs: &[std::path::PathBuf],
+) -> Result<(), String> {
+    let circom_bin = std::env::var("CIRCOM_BIN").unwrap_or_else(|_| "circom".to_string());
+    let run = |srcmap: bool| {
+        let mut cmd = Command::new(&circom_bin);
+        // --O0 keeps every signal in the witness.
+        cmd.arg(source_path).args(["--wasm", "--sym", "--O0", "-o"]);
+        cmd.arg(out_dir);
+        for lib in libs {
+            cmd.arg("-l").arg(lib);
+        }
+        if use_cpp {
+            cmd.arg("--c");
+        }
+        if srcmap {
+            cmd.arg("--srcmap");
+        }
+        cmd.output()
+            .map_err(|err| format!("failed to run circom compiler ('{circom_bin}'): {err}"))
+    };
+    let mut output = run(true)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("srcmap") || stderr.contains("unrecognized") {
+            eprintln!("Compiler doesn't support --srcmap, retrying without it");
+            output = run(false)?;
+        }
+    }
+    if output.status.success() {
+        return Ok(());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(format!(
+        "circom compilation failed:\nstdout: {stdout}\nstderr: {stderr}"
+    ))
+}
+
+/// Compare where the evaluator stopped with where the witness calculator did.
+/// Returns what is wrong when they disagree.
+fn stop_mismatch(stop: Option<&Stop>, calculation: &WitnessCalculation) -> Option<String> {
+    match (stop, &calculation.error) {
+        (Some(Stop::Violation(v)), Some(text)) => match parse_assert_stop(text) {
+            Some((template, line)) if template != v.template || line != v.line => Some(format!(
+                "{text}\nThe recorder stopped at another place: template {} line {}",
+                v.template, v.line
+            )),
+            _ => None,
+        },
+        (Some(Stop::Violation(v)), None) => Some(format!(
+            "the recorder found a failed constraint in template {} that Circom's witness \
+             calculator does not report: {}",
+            v.template, v.text
+        )),
+        (None, Some(text)) => Some(format!(
+            "{text}\nThe recorder did not reach this failure, so the recording holds no steps"
+        )),
+        _ => None,
     }
 }
 
@@ -2144,32 +1681,12 @@ fn parse_component_instances(source: &str) -> Vec<ComponentInstance> {
                 let after_eq = after_component[eq_pos + 1..].trim();
                 if let Some(paren_pos) = after_eq.find('(') {
                     let template_name = after_eq[..paren_pos].trim();
-                    // Extract integer-literal template args from
-                    // `Template(N, M, ...)` between the matching parens.
-                    // Non-literal args fall back to `0`; this matches
-                    // the evaluator's own degraded behaviour for
-                    // unresolved generic arguments and keeps the trace
-                    // producing concrete values for the common
-                    // `template Foo(N) { ... }` instantiation idiom.
-                    let template_args: Vec<i64> =
-                        if let Some(close_paren) = after_eq[paren_pos + 1..].find(')') {
-                            let inner = &after_eq[paren_pos + 1..paren_pos + 1 + close_paren];
-                            inner
-                                .split(',')
-                                .map(|s| s.trim())
-                                .filter(|s| !s.is_empty())
-                                .map(|s| s.parse::<i64>().unwrap_or(0))
-                                .collect()
-                        } else {
-                            Vec::new()
-                        };
                     if !name.is_empty() && !template_name.is_empty() {
                         components.push(ComponentInstance {
                             name: name.to_string(),
                             template_name: template_name.to_string(),
                             line: line_num,
                             parent_template: current_template.clone(),
-                            template_args,
                         });
                     }
                 }
@@ -2297,31 +1814,6 @@ fn parse_template_definitions(source: &str) -> Vec<TemplateDef> {
     }
 
     templates
-}
-
-/// Find the name of the template instantiated as `component main = TemplateName()`.
-///
-/// Returns `None` if no main component line is found.
-fn find_main_template_name(source: &str) -> Option<String> {
-    for line_text in source.lines() {
-        let trimmed = line_text.trim();
-        // Match patterns like: component main = TemplateName();
-        // or: component main = TemplateName(args);
-        // or: component main {public [a, b]} = TemplateName(args);
-        if trimmed.starts_with("component main") {
-            if let Some(eq_pos) = trimmed.find('=') {
-                let after_eq = trimmed[eq_pos + 1..].trim();
-                // Extract the template name (everything before the first '(')
-                if let Some(paren_pos) = after_eq.find('(') {
-                    let name = after_eq[..paren_pos].trim().to_string();
-                    if !name.is_empty() {
-                        return Some(name);
-                    }
-                }
-            }
-        }
-    }
-    None
 }
 
 /// Find every `signal {tag}` / `signal {tag=value}` annotation in
@@ -2673,424 +2165,6 @@ fn find_main_public_signals(source: &str) -> Vec<String> {
     Vec::new()
 }
 
-/// A parsed `signal input` declaration with its array dimensions and
-/// the source identifier of each dim (for parameterised templates).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct InputSignalDecl {
-    /// Bare signal name (without trailing `[N]` brackets).
-    name: String,
-    /// Each `[expr]` dimension token from the declaration, with the
-    /// raw expression source preserved so the caller can substitute
-    /// template-arg values (e.g. `[N]` -> `[3]` when `N=3`).  Scalar
-    /// signals carry an empty `dims` vector.
-    dims: Vec<String>,
-}
-
-/// Find input signal declarations for a specific template, capturing
-/// each declaration's name and its array dimensions (raw expression
-/// strings).  When the template has array-typed inputs, callers need
-/// the dimension expressions so they can compute the witness-size for
-/// each input given the template's actual generic arguments.
-///
-/// If `template_name` is `None`, falls back to collecting all input
-/// signals from the entire source (backward-compatible behaviour for
-/// single-template files used in early-2026 fixtures).
-fn find_template_input_decls(source: &str, template_name: Option<&str>) -> Vec<InputSignalDecl> {
-    let mut inputs = Vec::new();
-    let mut in_target_template = template_name.is_none();
-    let mut brace_depth = 0i32;
-
-    for line_text in source.lines() {
-        let trimmed = line_text.trim();
-
-        // Track when we enter/exit the target template.
-        if let Some(target) = template_name {
-            if trimmed.starts_with("template ") {
-                if let Some(paren_pos) = trimmed.find('(') {
-                    // Strip an optional `custom ` / `parallel `
-                    // modifier (Circom 2.0.6+ pragma custom_templates,
-                    // Circom 2.0+ parallel templates) so the name
-                    // match doesn't trip on `template custom Foo(` or
-                    // `template parallel Foo(`.
-                    let raw = trimmed[9..paren_pos].trim();
-                    let stripped = raw
-                        .strip_prefix("custom ")
-                        .or_else(|| raw.strip_prefix("parallel "))
-                        .map(|s| s.trim_start())
-                        .unwrap_or(raw);
-                    if stripped == target {
-                        in_target_template = true;
-                        brace_depth = 0;
-                    }
-                }
-            }
-        }
-
-        if in_target_template {
-            // Track brace depth to know when the template ends.
-            for ch in trimmed.chars() {
-                match ch {
-                    '{' => brace_depth += 1,
-                    '}' => {
-                        brace_depth -= 1;
-                        if brace_depth <= 0 && template_name.is_some() {
-                            in_target_template = false;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            // Parse signal input declarations within this template.
-            if let Some(rest) = trimmed.strip_prefix("signal input ") {
-                let raw = rest.trim();
-                // Strip an optional Circom 2.1+ tag block.  The tag
-                // names themselves are surfaced separately through
-                // `find_signal_tags`.
-                let raw = if let Some(after_brace) = raw.strip_prefix('{') {
-                    if let Some(close) = after_brace.find('}') {
-                        after_brace[close + 1..].trim()
-                    } else {
-                        raw
-                    }
-                } else {
-                    raw
-                };
-                let raw = raw.trim_end_matches(';').trim();
-                if !raw.is_empty() {
-                    let (name, dims) = split_array_dims(raw);
-                    inputs.push(InputSignalDecl { name, dims });
-                }
-            }
-        }
-    }
-
-    inputs
-}
-
-/// Extract integer-literal arguments from `component main = Foo(...)`.
-/// Non-literal args (rare for `main`, since circom's compile-time
-/// folding requires them to be constant) yield 0.  Returns an empty
-/// vector when no `component main` line exists.
-fn find_main_template_args(source: &str) -> Vec<i64> {
-    for line_text in source.lines() {
-        let trimmed = line_text.trim();
-        if !trimmed.starts_with("component main") {
-            continue;
-        }
-        let Some(eq_pos) = trimmed.find('=') else {
-            continue;
-        };
-        let after_eq = trimmed[eq_pos + 1..].trim();
-        let Some(open_paren) = after_eq.find('(') else {
-            continue;
-        };
-        let Some(close_paren) = after_eq[open_paren + 1..].find(')') else {
-            continue;
-        };
-        let inner = &after_eq[open_paren + 1..open_paren + 1 + close_paren];
-        return inner
-            .split(',')
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.parse::<i64>().unwrap_or(0))
-            .collect();
-    }
-    Vec::new()
-}
-
-/// Extract the generic-parameter names of `template Foo(N, M, ...)`
-/// for `template_name == Some("Foo")`.  Returns the parameters in
-/// declaration order.  Yields an empty vec if the template has no
-/// generic params or `template_name` is `None`.
-fn find_template_generic_params(source: &str, template_name: Option<&str>) -> Vec<String> {
-    let Some(target) = template_name else {
-        return Vec::new();
-    };
-    for line_text in source.lines() {
-        let trimmed = line_text.trim();
-        if !trimmed.starts_with("template ") {
-            continue;
-        }
-        let Some(open_paren) = trimmed.find('(') else {
-            continue;
-        };
-        let raw = trimmed[9..open_paren].trim();
-        // Strip an optional `custom ` / `parallel ` modifier so the
-        // name match works on `template custom Foo(` and
-        // `template parallel Foo(`.
-        let name = raw
-            .strip_prefix("custom ")
-            .or_else(|| raw.strip_prefix("parallel "))
-            .map(|s| s.trim_start())
-            .unwrap_or(raw);
-        if name != target {
-            continue;
-        }
-        let Some(close_paren) = trimmed[open_paren + 1..].find(')') else {
-            return Vec::new();
-        };
-        let inner = &trimmed[open_paren + 1..open_paren + 1 + close_paren];
-        return inner
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-    }
-    Vec::new()
-}
-
-/// Bind generic-parameter names to their corresponding template-arg
-/// values: `Sum(N) ... main = Sum(3)` -> `{"N" -> 3}`.  Extra args (or
-/// extra params without a matching arg) are silently dropped.
-fn bind_generic_args(params: &[String], args: &[i64]) -> HashMap<String, i64> {
-    params
-        .iter()
-        .zip(args.iter())
-        .map(|(p, a)| (p.clone(), *a))
-        .collect()
-}
-
-/// Build the witness-input map (name -> Vec<value-string>) from the
-/// main template's input-signal declarations.  Each scalar input gets
-/// a single `"0"` element; each array input gets `N` `"0"` elements
-/// where `N` is the resolved first dimension.  Bus-typed inputs
-/// (`input BusName() var;`, Circom 2.2+) are flattened to a single
-/// witness key (`var`) whose array length matches the bus's total
-/// scalar-field count — this is what `getInputSignalSize(hash("var"))`
-/// returns for a bus input, mirroring how circom's own
-/// `qualify_input` flattens nested object inputs.
-fn build_witness_inputs(
-    decls: &[InputSignalDecl],
-    generic_env: &HashMap<String, i64>,
-    bus_inputs: &[BusInputDecl],
-) -> HashMap<String, Vec<String>> {
-    let mut inputs = HashMap::new();
-    for d in decls {
-        // Total signal size = product of all dimensions (multi-dim
-        // arrays are flattened by circom into a single contiguous
-        // input buffer).  Scalars have `dims == []` so the product
-        // yields 1.
-        let mut size = 1usize;
-        for dim_expr in &d.dims {
-            size *= resolve_dim(dim_expr, generic_env).max(1);
-        }
-        inputs.insert(d.name.clone(), vec!["0".to_string(); size]);
-    }
-    for b in bus_inputs {
-        inputs.insert(b.name.clone(), vec!["0".to_string(); b.field_count.max(1)]);
-    }
-    inputs
-}
-
-/// A parsed `input BusName() var;` declaration captured from the main
-/// template body so the witness-input builder can request the right
-/// number of zero-defaulted slots from `setInputSignal`.  The
-/// `field_count` is resolved by looking up the matching bus
-/// declaration's `signal NAME;` count.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct BusInputDecl {
-    /// Bus variable name (the user-visible identifier in the template
-    /// body).
-    name: String,
-    /// Bus type name (matches the `bus NAME() { ... }` declaration).
-    #[allow(dead_code)]
-    bus_type: String,
-    /// Total number of scalar `signal` fields declared in the bus body
-    /// — this is what circom's `getInputSignalSize` returns for the
-    /// bus-input hash key.
-    field_count: usize,
-}
-
-/// Find bus-typed input declarations for a specific template, paired
-/// with the field-count of each matching bus.  When the bus type
-/// can't be resolved (e.g. the bus is declared in a file the recorder
-/// didn't scan), the entry is skipped — the witness calculator will
-/// surface a clear "Not enough values for input signal" error in that
-/// case which is more useful than a silent zero default.
-fn find_template_input_bus_decls(source: &str, template_name: Option<&str>) -> Vec<BusInputDecl> {
-    let buses = find_bus_decls(source);
-    let bus_field_counts: HashMap<String, usize> =
-        buses.into_iter().map(|(n, fs)| (n, fs.len())).collect();
-
-    let mut results = Vec::new();
-    let mut in_target = template_name.is_none();
-    let mut brace_depth = 0i32;
-
-    for line_text in source.lines() {
-        let trimmed = line_text.trim();
-
-        if let Some(target) = template_name {
-            if trimmed.starts_with("template ") {
-                if let Some(paren_pos) = trimmed.find('(') {
-                    let raw = trimmed[9..paren_pos].trim();
-                    let stripped = raw
-                        .strip_prefix("custom ")
-                        .or_else(|| raw.strip_prefix("parallel "))
-                        .map(|s| s.trim_start())
-                        .unwrap_or(raw);
-                    if stripped == target {
-                        in_target = true;
-                        brace_depth = 0;
-                    }
-                }
-            }
-        }
-
-        if in_target {
-            for ch in trimmed.chars() {
-                match ch {
-                    '{' => brace_depth += 1,
-                    '}' => {
-                        brace_depth -= 1;
-                        if brace_depth <= 0 && template_name.is_some() {
-                            in_target = false;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            // `input BusName() var;` — capture (var, BusName).  Strict
-            // shape match: `input` + ident + `()` + ident + `;`.
-            if let Some(rest) = trimmed.strip_prefix("input ") {
-                let rest = rest.trim();
-                if let Some(open_paren) = rest.find('(') {
-                    let bus_type = rest[..open_paren].trim().to_string();
-                    let after_paren = rest[open_paren + 1..].trim_start();
-                    if let Some(close_paren) = after_paren.find(')') {
-                        let between = after_paren[..close_paren].trim();
-                        if between.is_empty() {
-                            let after = after_paren[close_paren + 1..].trim();
-                            let var_name = after.trim_end_matches(';').trim();
-                            if !var_name.is_empty() && !bus_type.is_empty() {
-                                if let Some(&fc) = bus_field_counts.get(&bus_type) {
-                                    results.push(BusInputDecl {
-                                        name: var_name.to_string(),
-                                        bus_type,
-                                        field_count: fc,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    results
-}
-
-/// Source-level scan for top-level `bus NAME() { signal A; signal B; }`
-/// declarations.  Returns `[(bus_name, [field_names])]` in source
-/// order.  Mirrors the lightweight string scans elsewhere in this
-/// module (e.g. `find_template_input_decls`) — the structured parser
-/// in `evaluator::parse_program_with_buses` is the canonical source of
-/// the same data, but the input-builder runs before the structured
-/// parse so we re-derive it here from raw source.
-fn find_bus_decls(source: &str) -> Vec<(String, Vec<String>)> {
-    let mut out: Vec<(String, Vec<String>)> = Vec::new();
-    let mut current: Option<(String, Vec<String>)> = None;
-    let mut brace_depth = 0i32;
-
-    for line_text in source.lines() {
-        let trimmed = line_text.trim();
-        if current.is_none() && trimmed.starts_with("bus ") {
-            // Parse `bus NAME(...)`; tolerate optional generic-params block.
-            let after_bus = trimmed[4..].trim();
-            // The name ends at `(` or whitespace.
-            let name_end = after_bus
-                .find(|c: char| c == '(' || c.is_whitespace())
-                .unwrap_or(after_bus.len());
-            let name = after_bus[..name_end].to_string();
-            if !name.is_empty() {
-                current = Some((name, Vec::new()));
-                // Count `{` on this line to set brace_depth.
-                brace_depth = trimmed.chars().filter(|&c| c == '{').count() as i32
-                    - trimmed.chars().filter(|&c| c == '}').count() as i32;
-            }
-            continue;
-        }
-        if let Some((_, ref mut fields)) = current {
-            // Track brace depth.
-            for ch in trimmed.chars() {
-                match ch {
-                    '{' => brace_depth += 1,
-                    '}' => brace_depth -= 1,
-                    _ => {}
-                }
-            }
-            // `signal NAME;` field.  Only top-level inside the bus
-            // body (depth == 1 right before `}`).
-            if let Some(rest) = trimmed.strip_prefix("signal ") {
-                let raw = rest.trim().trim_end_matches(';').trim();
-                if !raw.is_empty() {
-                    let (fname, _dims) = split_array_dims(raw);
-                    fields.push(fname);
-                }
-            }
-            if brace_depth <= 0 {
-                if let Some(bus) = current.take() {
-                    out.push(bus);
-                }
-            }
-        }
-    }
-
-    out
-}
-
-/// Split `name[d1][d2]...` into `(name, [d1, d2, ...])`.  Each
-/// dimension is captured verbatim as a source-string slice (no parsing
-/// of the inner expression — that's the caller's job, since the
-/// dimension may reference template generic parameters).
-fn split_array_dims(decl: &str) -> (String, Vec<String>) {
-    let bytes = decl.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-        i += 1;
-    }
-    let name = std::str::from_utf8(&bytes[..i]).unwrap_or("").to_string();
-    let mut dims = Vec::new();
-    while i < bytes.len() && bytes[i] == b'[' {
-        let start = i + 1;
-        let mut depth = 1i32;
-        i += 1;
-        while i < bytes.len() && depth > 0 {
-            match bytes[i] {
-                b'[' => depth += 1,
-                b']' => depth -= 1,
-                _ => {}
-            }
-            i += 1;
-        }
-        // i now points one past the matching ']'; dim text is bytes[start..i-1]
-        let end = i.saturating_sub(1);
-        let dim = std::str::from_utf8(&bytes[start..end])
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        dims.push(dim);
-    }
-    (name, dims)
-}
-
-/// Resolve a dimension expression to an integer using the
-/// (template_param_name -> value) map.  Returns 1 on parse failure so
-/// the witness calculator at least gets a valid array shape (a real
-/// program will surface the error elsewhere).
-fn resolve_dim(expr: &str, generic_env: &HashMap<String, i64>) -> usize {
-    let expr = expr.trim();
-    if let Ok(n) = expr.parse::<i64>() {
-        return (n.max(0)) as usize;
-    }
-    if let Some(&v) = generic_env.get(expr) {
-        return (v.max(0)) as usize;
-    }
-    1
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3122,11 +2196,25 @@ mod tests {
     }
 
     #[test]
-    fn test_bigint_to_i64() {
-        assert_eq!(bigint_to_i64(&BigUint::from(0u64)), 0);
-        assert_eq!(bigint_to_i64(&BigUint::from(42u64)), 42);
-        assert_eq!(bigint_to_i64(&BigUint::from(94u64)), 94);
-        assert_eq!(bigint_to_i64(&BigUint::from(i64::MAX as u64)), i64::MAX);
+    fn test_number_record_keeps_every_digit() {
+        let type_id = TypeId(0);
+        for n in [0u64, 42, i64::MAX as u64] {
+            let expected = ValueRecord::Int {
+                i: n as i64,
+                type_id,
+            };
+            assert_eq!(number_record(&BigUint::from(n), type_id), expected);
+        }
+        for n in [
+            BigUint::from(i64::MAX as u64) + 1u8,
+            Field::default().neg(&1u8.into()),
+        ] {
+            let ValueRecord::BigInt { b, negative, .. } = number_record(&n, type_id) else {
+                panic!("{n} needs a BigInt");
+            };
+            assert!(!negative);
+            assert_eq!(BigUint::from_bytes_be(&b), n);
+        }
     }
 
     #[test]
@@ -3226,7 +2314,6 @@ template FlowTest() {
                     // `adder` is declared inside the `ComponentTest`
                     // template body, so its parent_template tracks that.
                     parent_template: Some("ComponentTest".to_string()),
-                    template_args: Vec::new(),
                 },
                 ComponentInstance {
                     name: "main".to_string(),
@@ -3235,7 +2322,6 @@ template FlowTest() {
                     // `component main = ...` is at file scope, so it has
                     // no parent template body — it's the root.
                     parent_template: None,
-                    template_args: Vec::new(),
                 },
             ]
         );
@@ -3257,21 +2343,18 @@ template FlowTest() {
             template_name: "Inner".to_string(),
             line: 24,
             parent_template: Some("Middle".to_string()),
-            template_args: Vec::new(),
         };
         let middle = ComponentInstance {
             name: "middle".to_string(),
             template_name: "Middle".to_string(),
             line: 31,
             parent_template: Some("NestedTemplate".to_string()),
-            template_args: Vec::new(),
         };
         let main = ComponentInstance {
             name: "main".to_string(),
             template_name: "NestedTemplate".to_string(),
             line: 35,
             parent_template: None,
-            template_args: Vec::new(),
         };
         let components = vec![inner.clone(), middle.clone(), main.clone()];
 
@@ -3292,21 +2375,18 @@ template FlowTest() {
             template_name: "Add5".to_string(),
             line: 33,
             parent_template: Some("SignalHierarchy".to_string()),
-            template_args: Vec::new(),
         };
         let mul2 = ComponentInstance {
             name: "mul2".to_string(),
             template_name: "Mul2".to_string(),
             line: 34,
             parent_template: Some("SignalHierarchy".to_string()),
-            template_args: Vec::new(),
         };
         let main = ComponentInstance {
             name: "main".to_string(),
             template_name: "SignalHierarchy".to_string(),
             line: 41,
             parent_template: None,
-            template_args: Vec::new(),
         };
         let components = vec![add5.clone(), mul2.clone(), main.clone()];
 

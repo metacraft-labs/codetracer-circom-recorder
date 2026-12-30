@@ -1,12 +1,10 @@
 //! Structured Circom evaluator.
 //!
 //! Parses Circom template bodies into a `Stmt`-typed AST and walks the
-//! statements in order to (a) compute concrete `i64`-valued signal /
-//! variable assignments (matching the language's compile-time witness
-//! semantics for inputs that default to `0`), and (b) drive the
-//! recorder's `register_step` / `register_variable_with_full_value` /
-//! `register_call` calls so the trace contains a step per executed
-//! line, a value per assignment, and a call per template instantiation.
+//! statements in order. All numbers are elements of the circuit's prime
+//! field ([`crate::field`]). The result holds a step per executed line, a
+//! value per assignment, and a component per template instantiation; the
+//! tracer turns it into recorder calls.
 //!
 //! Scope: this evaluator handles the constructs exercised by the
 //! shipped fixtures —
@@ -26,73 +24,14 @@
 //!   that still cannot be parsed keeps its error until `main`
 //!   reaches it.
 //!
-//! Anything outside this set falls back to the legacy brace-tracking
-//! parser in `tracer.rs`.
+//! Anything outside this set is an error with file and line, never a
+//! default value.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-thread_local! {
-    /// Active function table for the current evaluation.  Set by
-    /// `evaluate_template` for the duration of its body so existing
-    /// `eval_expr(...)` callers (which don't thread `fns` explicitly)
-    /// still resolve `Expr::Call(name, args)` references against the
-    /// surrounding program's `function` definitions.  Stored as a
-    /// raw pointer because the lifetime is bounded by the
-    /// `evaluate_template` call frame and the only consumers run on
-    /// the same thread.
-    static ACTIVE_FUNCTIONS: RefCell<*const HashMap<String, Function>> =
-        const { RefCell::new(std::ptr::null()) };
-}
+use num_bigint::BigUint;
 
-/// RAII guard that installs a function table for the lifetime of the
-/// guard, restoring the previous binding (typically a null pointer)
-/// when dropped.  Used by `evaluate_template` so nested calls into
-/// `eval_expr(...)` resolve `Expr::Call` references against the
-/// surrounding program's `function` definitions.
-struct FnsGuard {
-    prev: *const HashMap<String, Function>,
-}
-
-impl FnsGuard {
-    fn install(fns: &HashMap<String, Function>) -> Self {
-        let prev = ACTIVE_FUNCTIONS.with(|cell| {
-            let prev = *cell.borrow();
-            *cell.borrow_mut() = fns as *const _;
-            prev
-        });
-        Self { prev }
-    }
-}
-
-impl Drop for FnsGuard {
-    fn drop(&mut self) {
-        ACTIVE_FUNCTIONS.with(|cell| {
-            *cell.borrow_mut() = self.prev;
-        });
-    }
-}
-
-/// Run `f` with the active function table (if any) borrowed for the
-/// duration of the closure.  Safe wrapper around the raw thread-local
-/// pointer — the closure cannot outlive the `FnsGuard` that installed
-/// the binding because it runs synchronously inside the same
-/// `with(...)` callback.
-fn with_active_fns<R>(f: impl FnOnce(Option<&HashMap<String, Function>>) -> R) -> R {
-    ACTIVE_FUNCTIONS.with(|cell| {
-        let p = *cell.borrow();
-        let opt = if p.is_null() {
-            None
-        } else {
-            // Safety: the pointer is valid for the lifetime of the
-            // surrounding `FnsGuard` (installed by
-            // `evaluate_template`), which always outlives this
-            // synchronous closure.
-            Some(unsafe { &*p })
-        };
-        f(opt)
-    })
-}
+use crate::field::Field;
 
 // ---------------------------------------------------------------------------
 // AST
@@ -120,7 +59,7 @@ pub enum AssignOp {
 #[derive(Debug, Clone)]
 pub enum Expr {
     /// Integer literal (positive only — unary minus is `Unary`).
-    Int(i64),
+    Int(BigUint),
     /// Plain identifier (variable or signal in scope).
     Ident(String),
     /// Member access `a.b` (typically `component.signal`).
@@ -142,6 +81,16 @@ pub enum Expr {
     Call(String, Vec<Expr>),
     /// Array literal `[a, b, ...]`.
     Array(Vec<Expr>),
+    /// `(a, b, ...)`: several outputs of an anonymous component, or the
+    /// targets they are assigned to.
+    Tuple(Vec<Expr>),
+    /// Anonymous component `Template(args)(inputs)`; an input may be named,
+    /// as in `Template(args)(a <== x)`.
+    Anonymous {
+        template: String,
+        args: Vec<Expr>,
+        inputs: Vec<(Option<String>, Expr)>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,23 +192,11 @@ pub enum Stmt {
     ComponentPlaceholder { line: u32, name: String },
     /// `component name[N];` — a component-array declaration, with each
     /// element instantiated separately (typically inside a for loop)
-    /// via `name[i] = Template(args);`.  Stored separately from
-    /// `ComponentDecl` so the structured evaluator can pre-allocate
-    /// the array slot before the per-element instantiations land.
+    /// via `name[i] = Template(args);`, a [`Stmt::Assign`].
     ComponentArrayDecl {
         line: u32,
         name: String,
         dims: Vec<Expr>,
-    },
-    /// `name[i] = Template(args);` — element-wise component-array
-    /// instantiation, typically inside a for loop.  The `index` is
-    /// evaluated against the current env to pick the slot.
-    ComponentArrayAssign {
-        line: u32,
-        name: String,
-        index: Expr,
-        template: String,
-        args: Vec<Expr>,
     },
     /// Naked expression statement (e.g. `i++`).
     ExprStmt { line: u32, expr: Expr },
@@ -339,6 +276,16 @@ pub struct Bus {
     pub fields: Vec<String>,
 }
 
+/// The declaration `component main {public [...]} = Template(args);`.
+#[derive(Debug, Clone)]
+pub struct MainComponent {
+    pub file: std::path::PathBuf,
+    /// 1-based source line of the `component` keyword.
+    pub line: u32,
+    pub template: String,
+    pub args: Vec<Expr>,
+}
+
 // ---------------------------------------------------------------------------
 // Tokenizer
 // ---------------------------------------------------------------------------
@@ -346,7 +293,7 @@ pub struct Bus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Tok {
     Ident(String),
-    Int(String), // Lexed as string so we can preserve large literals; we parse to i64 lazily.
+    Int(BigUint),
     Str(String),
     Punct(String),
     Eof,
@@ -421,9 +368,11 @@ fn tokenize(src: &str) -> Vec<LexedTok> {
             continue;
         }
         // Identifier
-        if b.is_ascii_alphabetic() || b == b'_' {
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
             let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
                 i += 1;
             }
             out.push(LexedTok {
@@ -432,14 +381,20 @@ fn tokenize(src: &str) -> Vec<LexedTok> {
             });
             continue;
         }
-        // Integer
+        // Integer, decimal or hexadecimal
         if b.is_ascii_digit() {
-            let start = i;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
+            let hex = b == b'0' && bytes.get(i + 1) == Some(&b'x');
+            let radix = if hex { 16 } else { 10 };
+            let start = if hex { i + 2 } else { i };
+            i = start;
+            while i < bytes.len() && (bytes[i] as char).is_digit(radix) {
                 i += 1;
             }
             out.push(LexedTok {
-                tok: Tok::Int(std::str::from_utf8(&bytes[start..i]).unwrap().to_string()),
+                tok: match BigUint::parse_bytes(&bytes[start..i], radix) {
+                    Some(n) => Tok::Int(n),
+                    None => Tok::Punct("0x".to_string()),
+                },
                 line,
             });
             continue;
@@ -481,6 +436,11 @@ fn tokenize(src: &str) -> Vec<LexedTok> {
                 | "-="
                 | "*="
                 | "/="
+                | "\\="
+                | "%="
+                | "&="
+                | "|="
+                | "^="
                 | "**"
         ) {
             out.push(LexedTok {
@@ -533,7 +493,6 @@ impl Parser {
     fn peek_line(&self) -> u32 {
         self.toks[self.pos].line
     }
-    #[allow(dead_code)]
     fn peek_at(&self, n: usize) -> &Tok {
         &self.toks[(self.pos + n).min(self.toks.len() - 1)].tok
     }
@@ -581,6 +540,10 @@ impl Parser {
     // ---- Expression parser (Pratt-style) ----
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
+        // `parallel` only changes how the calculator is compiled.
+        if matches!(self.peek_at(1), Tok::Ident(_)) {
+            self.eat_ident("parallel");
+        }
         self.parse_ternary()
     }
 
@@ -613,15 +576,35 @@ impl Parser {
         Ok(lhs)
     }
     fn parse_and(&mut self) -> Result<Expr, String> {
-        let mut lhs = self.parse_bitor()?;
+        let mut lhs = self.parse_comparison()?;
         while let Tok::Punct(p) = self.peek() {
             if p == "&&" {
                 self.bump();
-                let rhs = self.parse_bitor()?;
+                let rhs = self.parse_comparison()?;
                 lhs = Expr::Binary(BinOp::And, Box::new(lhs), Box::new(rhs));
             } else {
                 break;
             }
+        }
+        Ok(lhs)
+    }
+    /// The comparisons share one level, below the bit operators: unlike in C,
+    /// `x & 1 == 1` is `(x & 1) == 1` (`Expression10` in the compiler grammar).
+    fn parse_comparison(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_bitor()?;
+        while let Tok::Punct(p) = self.peek() {
+            let op = match p.as_str() {
+                "==" => BinOp::Eq,
+                "!=" => BinOp::Ne,
+                "<" => BinOp::Lt,
+                "<=" => BinOp::Le,
+                ">" => BinOp::Gt,
+                ">=" => BinOp::Ge,
+                _ => break,
+            };
+            self.bump();
+            let rhs = self.parse_bitor()?;
+            lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
         }
         Ok(lhs)
     }
@@ -652,45 +635,15 @@ impl Parser {
         Ok(lhs)
     }
     fn parse_bitand(&mut self) -> Result<Expr, String> {
-        let mut lhs = self.parse_eq()?;
+        let mut lhs = self.parse_shift()?;
         while let Tok::Punct(p) = self.peek() {
             if p == "&" {
                 self.bump();
-                let rhs = self.parse_eq()?;
+                let rhs = self.parse_shift()?;
                 lhs = Expr::Binary(BinOp::BitAnd, Box::new(lhs), Box::new(rhs));
             } else {
                 break;
             }
-        }
-        Ok(lhs)
-    }
-    fn parse_eq(&mut self) -> Result<Expr, String> {
-        let mut lhs = self.parse_rel()?;
-        while let Tok::Punct(p) = self.peek() {
-            let op = match p.as_str() {
-                "==" => BinOp::Eq,
-                "!=" => BinOp::Ne,
-                _ => break,
-            };
-            self.bump();
-            let rhs = self.parse_rel()?;
-            lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
-        }
-        Ok(lhs)
-    }
-    fn parse_rel(&mut self) -> Result<Expr, String> {
-        let mut lhs = self.parse_shift()?;
-        while let Tok::Punct(p) = self.peek() {
-            let op = match p.as_str() {
-                "<" => BinOp::Lt,
-                "<=" => BinOp::Le,
-                ">" => BinOp::Gt,
-                ">=" => BinOp::Ge,
-                _ => break,
-            };
-            self.bump();
-            let rhs = self.parse_shift()?;
-            lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
         }
         Ok(lhs)
     }
@@ -787,12 +740,9 @@ impl Parser {
     }
     fn parse_primary(&mut self) -> Result<Expr, String> {
         match self.peek().clone() {
-            Tok::Int(s) => {
+            Tok::Int(n) => {
                 self.bump();
-                let n = s.parse::<i128>().unwrap_or(0);
-                Ok(Expr::Int(
-                    n.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
-                ))
+                Ok(Expr::Int(n))
             }
             Tok::Ident(name) => {
                 self.bump();
@@ -809,17 +759,33 @@ impl Parser {
                         }
                     }
                     self.expect_punct(")")?;
+                    if matches!(self.peek(), Tok::Punct(p) if p == "(") {
+                        let inputs = self.parse_anonymous_inputs()?;
+                        return Ok(Expr::Anonymous {
+                            template: name,
+                            args,
+                            inputs,
+                        });
+                    }
                     return Ok(Expr::Call(name, args));
                 }
                 Ok(Expr::Ident(name))
             }
             Tok::Str(_) => {
                 self.bump();
-                Ok(Expr::Int(0))
+                Ok(Expr::Int(BigUint::ZERO))
             }
             Tok::Punct(p) if p == "(" => {
                 self.bump();
                 let e = self.parse_expr()?;
+                if matches!(self.peek(), Tok::Punct(p) if p == ",") {
+                    let mut items = vec![e];
+                    while self.eat_punct(",") {
+                        items.push(self.parse_expr()?);
+                    }
+                    self.expect_punct(")")?;
+                    return Ok(Expr::Tuple(items));
+                }
                 self.expect_punct(")")?;
                 Ok(Expr::Paren(Box::new(e)))
             }
@@ -841,6 +807,28 @@ impl Parser {
         }
     }
 
+    /// The second argument list of an anonymous component.
+    fn parse_anonymous_inputs(&mut self) -> Result<Vec<(Option<String>, Expr)>, String> {
+        self.expect_punct("(")?;
+        let mut inputs = Vec::new();
+        while !matches!(self.peek(), Tok::Punct(p) if p == ")") {
+            let named = matches!(self.peek_at(1), Tok::Punct(p) if p == "<==" || p == "<--");
+            let name = if named {
+                let name = self.expect_ident()?;
+                self.bump();
+                Some(name)
+            } else {
+                None
+            };
+            inputs.push((name, self.parse_expr()?));
+            if !self.eat_punct(",") {
+                break;
+            }
+        }
+        self.expect_punct(")")?;
+        Ok(inputs)
+    }
+
     // ---- Statement parser ----
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
@@ -860,6 +848,9 @@ impl Parser {
         }
         if matches!(self.peek(), Tok::Ident(s) if s == "var") {
             return self.parse_var_decls();
+        }
+        if matches!(self.peek(), Tok::Ident(s) if s == "component") {
+            return self.parse_component_decls();
         }
         Ok(vec![self.parse_stmt()?])
     }
@@ -890,7 +881,43 @@ impl Parser {
                 break;
             }
         }
-        self.eat_punct(";");
+        self.expect_punct(";")?;
+        Ok(stmts)
+    }
+
+    /// `component a = T(1), b[2], c;`. The elements of an array and a
+    /// component without a template get theirs later, by `b[0] = T(args);`.
+    fn parse_component_decls(&mut self) -> Result<Vec<Stmt>, String> {
+        let line = self.peek_line();
+        self.expect_ident()?; // component
+        let mut stmts = Vec::new();
+        loop {
+            let name = self.expect_ident()?;
+            let mut dims = Vec::new();
+            while self.eat_punct("[") {
+                dims.push(self.parse_expr()?);
+                self.expect_punct("]")?;
+            }
+            if !dims.is_empty() {
+                stmts.push(Stmt::ComponentArrayDecl { line, name, dims });
+            } else if self.eat_punct("=") {
+                let Expr::Call(template, args) = self.parse_expr()? else {
+                    return Err(self.err_here("expected `Template(args)`"));
+                };
+                stmts.push(Stmt::ComponentDecl {
+                    line,
+                    name,
+                    template,
+                    args,
+                });
+            } else {
+                stmts.push(Stmt::ComponentPlaceholder { line, name });
+            }
+            if !self.eat_punct(",") {
+                break;
+            }
+        }
+        self.expect_punct(";")?;
         Ok(stmts)
     }
 
@@ -950,7 +977,7 @@ impl Parser {
                 break;
             }
         }
-        self.eat_punct(";");
+        self.expect_punct(";")?;
         Ok(stmts)
     }
 
@@ -969,7 +996,7 @@ impl Parser {
             } else {
                 None
             };
-            self.eat_punct(";");
+            self.expect_punct(";")?;
             return Ok(Stmt::VarDecl {
                 line,
                 name,
@@ -1005,7 +1032,7 @@ impl Parser {
                         self.bump(); // )
                         if let Tok::Ident(var_name) = self.peek().clone() {
                             self.bump(); // var name
-                            self.eat_punct(";");
+                            self.expect_punct(";")?;
                             return Ok(Stmt::InputBusDecl {
                                 line,
                                 name: var_name,
@@ -1050,7 +1077,7 @@ impl Parser {
                     dims.push(self.parse_expr()?);
                     self.expect_punct("]")?;
                 }
-                self.eat_punct(";");
+                self.expect_punct(";")?;
                 return Ok(Stmt::SignalDecl {
                     line,
                     name,
@@ -1058,51 +1085,6 @@ impl Parser {
                     dims,
                 });
             }
-        }
-        // component declaration: either a scalar
-        //   `component name = Template(args);`
-        // or an array
-        //   `component name[N];` (with per-element instantiation
-        //   `name[i] = Template(args);` lifted into Stmt::Assign or
-        //   Stmt::ComponentArrayAssign by the assignment parser
-        //   below).
-        if self.eat_ident("component") {
-            let name = self.expect_ident()?;
-            // Component-array declaration (no `=` follows; instead one
-            // or more `[expr]` index dimensions).
-            if matches!(self.peek(), Tok::Punct(p) if p == "[") {
-                let mut dims = Vec::new();
-                while self.eat_punct("[") {
-                    dims.push(self.parse_expr()?);
-                    self.expect_punct("]")?;
-                }
-                self.eat_punct(";");
-                return Ok(Stmt::ComponentArrayDecl { line, name, dims });
-            }
-            if self.eat_punct(";") || matches!(self.peek(), Tok::Punct(p) if p == "," || p == ";") {
-                self.eat_punct(";");
-                return Ok(Stmt::ComponentPlaceholder { line, name });
-            }
-            self.expect_punct("=")?;
-            let template = self.expect_ident()?;
-            self.expect_punct("(")?;
-            let mut args = Vec::new();
-            if !matches!(self.peek(), Tok::Punct(p) if p == ")") {
-                loop {
-                    args.push(self.parse_expr()?);
-                    if !self.eat_punct(",") {
-                        break;
-                    }
-                }
-            }
-            self.expect_punct(")")?;
-            self.eat_punct(";");
-            return Ok(Stmt::ComponentDecl {
-                line,
-                name,
-                template,
-                args,
-            });
         }
         // if
         if self.eat_ident("if") {
@@ -1151,7 +1133,7 @@ impl Parser {
             // The update is a single statement-shaped clause without a
             // trailing `;`, e.g. `i++` or `i = i + 1`.  Parse it
             // manually so we don't consume past the `)`.
-            let update = self.parse_for_update()?;
+            let update = self.parse_substitution()?;
             self.expect_punct(")")?;
             let body = if matches!(self.peek(), Tok::Punct(p) if p == "{") {
                 self.parse_block()?
@@ -1180,10 +1162,10 @@ impl Parser {
                 }
             }
             self.expect_punct(")")?;
-            self.eat_punct(";");
+            self.expect_punct(";")?;
             return Ok(Stmt::ExprStmt {
                 line,
-                expr: Expr::Int(0),
+                expr: Expr::Int(BigUint::ZERO),
             });
         }
         // return (rare in template bodies but supported in function defs)
@@ -1193,193 +1175,70 @@ impl Parser {
             } else {
                 None
             };
-            self.eat_punct(";");
+            self.expect_punct(";")?;
             return Ok(Stmt::Return { line, value });
         }
-        // expression-led statement: lhs followed by an assignment / constraint operator.
-        let lhs = self.parse_expr()?;
-        let line_of_op = self.peek_line();
-        let stmt = if self.eat_punct("<==") {
-            let rhs = self.parse_expr()?;
-            self.eat_punct(";");
-            Stmt::Assign {
-                line: line_of_op.min(line),
-                op: AssignOp::SignalAssignConstrain,
-                lhs,
-                rhs,
-            }
-        } else if self.eat_punct("<--") {
-            let rhs = self.parse_expr()?;
-            self.eat_punct(";");
-            Stmt::Assign {
-                line: line_of_op.min(line),
-                op: AssignOp::SignalAssign,
-                lhs,
-                rhs,
-            }
-        } else if self.eat_punct("===") {
-            let rhs = self.parse_expr()?;
-            self.eat_punct(";");
-            Stmt::Constraint {
-                line: line_of_op.min(line),
-                lhs,
-                rhs,
-            }
-        } else if self.eat_punct("==>") {
-            // `lhs ==> rhs` is `rhs <== lhs`.
-            let rhs = self.parse_expr()?;
-            self.eat_punct(";");
-            Stmt::Assign {
-                line: line_of_op.min(line),
-                op: AssignOp::SignalAssignConstrain,
-                lhs: rhs,
-                rhs: lhs,
-            }
-        } else if self.eat_punct("-->") {
-            // `lhs --> rhs` is `rhs <-- lhs`.
-            let rhs = self.parse_expr()?;
-            self.eat_punct(";");
-            Stmt::Assign {
-                line: line_of_op.min(line),
-                op: AssignOp::SignalAssign,
-                lhs: rhs,
-                rhs: lhs,
-            }
-        } else if self.eat_punct("=") {
-            let rhs = self.parse_expr()?;
-            self.eat_punct(";");
-            // Recognise the component-array element-instantiation
-            // pattern `name[i] = Template(args);` and lift it to a
-            // dedicated statement so the structured evaluator can wire
-            // it into the per-element call frame for that slot.
-            if let (Expr::Index(box_name, box_idx), Expr::Call(tmpl, args)) = (&lhs, &rhs) {
-                if let Expr::Ident(arr_name) = box_name.as_ref() {
-                    return Ok(Stmt::ComponentArrayAssign {
-                        line,
-                        name: arr_name.clone(),
-                        index: (**box_idx).clone(),
-                        template: tmpl.clone(),
-                        args: args.clone(),
-                    });
-                }
-            }
-            if let (Expr::Ident(name), Expr::Call(tmpl, args)) = (&lhs, &rhs) {
-                return Ok(Stmt::ComponentDecl {
-                    line,
-                    name: name.clone(),
-                    template: tmpl.clone(),
-                    args: args.clone(),
-                });
-            }
-            Stmt::Assign {
-                line,
-                op: AssignOp::VarAssign,
-                lhs,
-                rhs,
-            }
-        } else if let Tok::Punct(p) = self.peek().clone() {
-            if p == "++" {
-                self.bump();
-                self.eat_punct(";");
-                // Model `i++` as `i = i + 1`.
-                let rhs = Expr::Binary(BinOp::Add, Box::new(lhs.clone()), Box::new(Expr::Int(1)));
-                Stmt::Assign {
-                    line,
-                    op: AssignOp::VarAssign,
-                    lhs,
-                    rhs,
-                }
-            } else if p == "--" {
-                self.bump();
-                self.eat_punct(";");
-                let rhs = Expr::Binary(BinOp::Sub, Box::new(lhs.clone()), Box::new(Expr::Int(1)));
-                Stmt::Assign {
-                    line,
-                    op: AssignOp::VarAssign,
-                    lhs,
-                    rhs,
-                }
-            } else if p == "+=" || p == "-=" || p == "*=" || p == "/=" {
-                let op_kind = match p.as_str() {
-                    "+=" => BinOp::Add,
-                    "-=" => BinOp::Sub,
-                    "*=" => BinOp::Mul,
-                    _ => BinOp::Div,
-                };
-                self.bump();
-                let rhs = self.parse_expr()?;
-                self.eat_punct(";");
-                let new_rhs = Expr::Binary(op_kind, Box::new(lhs.clone()), Box::new(rhs));
-                Stmt::Assign {
-                    line,
-                    op: AssignOp::VarAssign,
-                    lhs,
-                    rhs: new_rhs,
-                }
-            } else {
-                self.eat_punct(";");
-                Stmt::ExprStmt { line, expr: lhs }
-            }
-        } else {
-            self.eat_punct(";");
-            Stmt::ExprStmt { line, expr: lhs }
-        };
+        let stmt = self.parse_substitution()?;
+        self.expect_punct(";")?;
         Ok(stmt)
     }
 
-    fn parse_for_update(&mut self) -> Result<Stmt, String> {
+    /// An expression, or an assignment or constraint it begins, without the
+    /// closing `;`.
+    fn parse_substitution(&mut self) -> Result<Stmt, String> {
         let line = self.peek_line();
         let lhs = self.parse_expr()?;
-        if let Tok::Punct(p) = self.peek().clone() {
-            if p == "++" {
-                self.bump();
-                let rhs = Expr::Binary(BinOp::Add, Box::new(lhs.clone()), Box::new(Expr::Int(1)));
-                return Ok(Stmt::Assign {
-                    line,
-                    op: AssignOp::VarAssign,
-                    lhs,
-                    rhs,
-                });
-            }
-            if p == "--" {
-                self.bump();
-                let rhs = Expr::Binary(BinOp::Sub, Box::new(lhs.clone()), Box::new(Expr::Int(1)));
-                return Ok(Stmt::Assign {
-                    line,
-                    op: AssignOp::VarAssign,
-                    lhs,
-                    rhs,
-                });
-            }
-            if p == "=" {
-                self.bump();
-                let rhs = self.parse_expr()?;
-                return Ok(Stmt::Assign {
-                    line,
-                    op: AssignOp::VarAssign,
-                    lhs,
-                    rhs,
-                });
-            }
-            if p == "+=" || p == "-=" || p == "*=" || p == "/=" {
-                let op_kind = match p.as_str() {
-                    "+=" => BinOp::Add,
-                    "-=" => BinOp::Sub,
-                    "*=" => BinOp::Mul,
-                    _ => BinOp::Div,
-                };
-                self.bump();
-                let rhs = self.parse_expr()?;
-                let new_rhs = Expr::Binary(op_kind, Box::new(lhs.clone()), Box::new(rhs));
-                return Ok(Stmt::Assign {
-                    line,
-                    op: AssignOp::VarAssign,
-                    lhs,
-                    rhs: new_rhs,
-                });
-            }
+        let Tok::Punct(p) = self.peek().clone() else {
+            return Ok(Stmt::ExprStmt { line, expr: lhs });
+        };
+        let compound = match p.as_str() {
+            "++" | "+=" => Some(BinOp::Add),
+            "--" | "-=" => Some(BinOp::Sub),
+            "*=" => Some(BinOp::Mul),
+            "/=" => Some(BinOp::Div),
+            "\\=" => Some(BinOp::IntDiv),
+            "%=" => Some(BinOp::Mod),
+            "**=" => Some(BinOp::Pow),
+            "<<=" => Some(BinOp::Shl),
+            ">>=" => Some(BinOp::Shr),
+            "&=" => Some(BinOp::BitAnd),
+            "|=" => Some(BinOp::BitOr),
+            "^=" => Some(BinOp::BitXor),
+            _ => None,
+        };
+        if let Some(op) = compound {
+            // `x += e` is `x = x + e`, and `x++` is `x = x + 1`.
+            self.bump();
+            let operand = if p == "++" || p == "--" {
+                Expr::Int(BigUint::from(1u8))
+            } else {
+                self.parse_expr()?
+            };
+            return Ok(Stmt::Assign {
+                line,
+                op: AssignOp::VarAssign,
+                lhs: lhs.clone(),
+                rhs: Expr::Binary(op, Box::new(lhs), Box::new(operand)),
+            });
         }
-        Ok(Stmt::ExprStmt { line, expr: lhs })
+        if p == "===" {
+            self.bump();
+            let rhs = self.parse_expr()?;
+            return Ok(Stmt::Constraint { line, lhs, rhs });
+        }
+        // `a ==> b` is `b <== a`.
+        let (op, reversed) = match p.as_str() {
+            "=" => (AssignOp::VarAssign, false),
+            "<==" => (AssignOp::SignalAssignConstrain, false),
+            "<--" => (AssignOp::SignalAssign, false),
+            "==>" => (AssignOp::SignalAssignConstrain, true),
+            "-->" => (AssignOp::SignalAssign, true),
+            _ => return Ok(Stmt::ExprStmt { line, expr: lhs }),
+        };
+        self.bump();
+        let rhs = self.parse_expr()?;
+        let (lhs, rhs) = if reversed { (rhs, lhs) } else { (lhs, rhs) };
+        Ok(Stmt::Assign { line, op, lhs, rhs })
     }
 
     fn parse_function(&mut self) -> Result<Function, String> {
@@ -1542,6 +1401,46 @@ pub fn parse_program(src: &str) -> (Vec<Template>, Vec<Function>) {
 /// the existing `parse_program` callers don't have to thread the
 /// (currently empty for ~99% of fixtures) bus list through.
 pub type ParsedProgram = (Vec<Template>, Vec<Function>, Vec<Bus>);
+
+/// Find the main component of a source file.
+pub fn parse_main_component(src: &str, file: &str) -> Result<Option<MainComponent>, String> {
+    let mut parser = Parser::with_file(tokenize(src), file.to_string());
+    let mut depth = 0usize;
+    loop {
+        match parser.peek() {
+            Tok::Eof => return Ok(None),
+            Tok::Punct(p) if p == "{" => depth += 1,
+            Tok::Punct(p) if p == "}" => depth = depth.saturating_sub(1),
+            Tok::Ident(word) if depth == 0 && word == "component" => break,
+            _ => {}
+        }
+        parser.bump();
+    }
+    let line = parser.peek_line();
+    parser.bump(); // component
+    if !parser.eat_ident("main") {
+        return Err(parser.err_here("expected `main`"));
+    }
+    if parser.eat_punct("{") {
+        while !parser.eat_punct("}") {
+            if matches!(parser.peek(), Tok::Eof) {
+                return Err(parser.err_here("expected `}`"));
+            }
+            parser.bump();
+        }
+    }
+    parser.expect_punct("=")?;
+    let Expr::Call(template, args) = parser.parse_expr()? else {
+        return Err(parser.err_here("expected `Template(args)`"));
+    };
+    parser.expect_punct(";")?;
+    Ok(Some(MainComponent {
+        file: file.into(),
+        line,
+        template,
+        args,
+    }))
+}
 
 pub fn parse_program_with_buses(src: &str) -> Result<ParsedProgram, String> {
     parse_program_in_file(src, "")
@@ -1718,32 +1617,65 @@ pub fn parse_program_in_file(src: &str, file: &str) -> Result<ParsedProgram, Str
 // ---------------------------------------------------------------------------
 // Evaluator
 // ---------------------------------------------------------------------------
+//
+// The evaluator runs the program once, in the order of Circom's own witness
+// calculator: a component runs as soon as its last input signal is assigned,
+// or where it is created when it has no inputs. All numbers are elements of
+// the circuit's prime field. Whatever the evaluator cannot compute ends the
+// evaluation with an error; it never stands in a default value.
 
 /// A computed value carried in the evaluation environment.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
-    Int(i64),
-    /// A signal that has been declared but not yet assigned.  Default
-    /// value is 0 (matches the witness behaviour for unconstrained
-    /// inputs).
-    UnsetSignal,
-    /// A sub-component instance with a (signal-name -> value) map for
-    /// its outputs.  Reading `comp.signal` looks up the inner map.
-    Component {
-        template: String,
-        signals: HashMap<String, i64>,
-    },
-    /// An array — used for `signal x[N]` declarations.
+    Int(BigUint),
+    /// A signal that has been declared but not yet assigned.
+    Unset,
     Array(Vec<Value>),
+    /// A bus-typed signal: its fields in declaration order.
+    Bus {
+        bus: String,
+        fields: Vec<(String, Value)>,
+    },
+    /// What an anonymous component with several outputs returns, or a list
+    /// of assignment targets.
+    Tuple(Vec<Value>),
+    /// `component c;` before it gets a template.
+    EmptyComponent,
+    /// A sub-component: an index into [`EvalResult::components`].
+    Component(usize),
 }
 
-impl Value {
-    pub fn as_int(&self) -> Option<i64> {
-        match self {
-            Value::Int(n) => Some(*n),
-            Value::UnsetSignal => Some(0),
-            _ => None,
+/// Every number inside `value`, named as in Circom's `.sym` file: `x`,
+/// `x[1][0]`, `p.field`.
+pub fn value_leaves(name: &str, value: &Value) -> Vec<(String, BigUint)> {
+    let mut out = Vec::new();
+    collect_leaves(name, value, &mut out);
+    out
+}
+
+fn collect_leaves(name: &str, value: &Value, out: &mut Vec<(String, BigUint)>) {
+    match value {
+        Value::Int(n) => out.push((name.to_string(), n.clone())),
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                collect_leaves(&format!("{name}[{i}]"), item, out);
+            }
         }
+        Value::Bus { fields, .. } => {
+            for (field, item) in fields {
+                collect_leaves(&format!("{name}.{field}"), item, out);
+            }
+        }
+        Value::Unset | Value::Tuple(_) | Value::EmptyComponent | Value::Component(_) => {}
+    }
+}
+
+/// How many scalars `value` holds.
+pub fn leaf_count(value: &Value) -> usize {
+    match value {
+        Value::Array(items) => items.iter().map(leaf_count).sum(),
+        Value::Bus { fields, .. } => fields.iter().map(|(_, v)| leaf_count(v)).sum(),
+        _ => 1,
     }
 }
 
@@ -1758,77 +1690,94 @@ pub struct EvalEvent {
 pub enum EvalEventKind {
     /// A bare step at this line (no variable update).
     Step,
-    /// A signal / variable update.  `name` is the printable name
-    /// (e.g. `total`, `add5.x`, `inner.out`); `value` is the i64.
-    /// `is_bool` is true when the signal is constrained to {0,1} via
-    /// the canonical `signal * (signal - 1) === 0` Boolean
-    /// constraint — the recorder surfaces such variables as
-    /// `ValueRecord::Bool` rather than as generic `ValueRecord::Int`.
+    /// A signal / variable update. `name` is the printable name (e.g.
+    /// `total`, `add5.x`, `bits[3]`). `is_bool` is true when the signal is
+    /// constrained to {0,1} by `signal * (signal - 1) === 0` and the value
+    /// is one of the two; the recorder shows it as a `ValueRecord::Bool`.
     Variable {
         name: String,
-        value: i64,
+        value: BigUint,
         is_bool: bool,
     },
-    /// Component instantiation — recurse into the named template.
-    /// `args` contains numeric template arguments captured from the
-    /// instantiation site (e.g. `Sub(N)` with N=4 -> `vec![4]`).
-    ComponentEnter {
-        comp_name: String,
-        template: String,
-        args: Vec<i64>,
-    },
-    /// Wire a value into a sub-component's input signal.  Emitted as
-    /// part of evaluating `comp.in <== expr;` so the recorder can
-    /// surface the wire as a step + variable event under the parent
-    /// frame, then propagate the value into the sub-component's input
-    /// env.
-    Wire {
-        comp_name: String,
-        signal_name: String,
-        value: i64,
-    },
-    /// A `===` constraint that the structured evaluator detects does
-    /// NOT hold under the current evaluation env (LHS != RHS).  The
-    /// recorder surfaces this as a tagged constraint-violation
-    /// special event so debugger consumers can flag the offending
-    /// line without waiting for the witness calculator to fail.
-    /// Used by the range-proof fixture to detect out-of-range inputs
-    /// at evaluator time.
-    ConstraintViolation {
-        lhs_value: i64,
-        rhs_value: i64,
-        text: String,
-    },
+    /// Component instantiation: `component` is its index in
+    /// [`EvalResult::components`].
+    ComponentEnter { component: usize },
+    /// A `===` constraint or an `assert` that does not hold. It is the last
+    /// event of the evaluation.
+    ConstraintViolation { text: String },
 }
 
-/// Evaluation context for a single template.
+/// Where the evaluation found a constraint or an assertion that does not hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Violation {
+    pub template: String,
+    pub line: u32,
+    pub text: String,
+}
+
+/// Why an evaluation ended before the end of the program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stop {
+    Violation(Violation),
+    /// Something the evaluator cannot compute, with file and line.
+    Error(String),
+}
+
+/// One value given to one signal, under the signal's name in the `.sym` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssignedSignal {
+    pub name: String,
+    pub value: BigUint,
+    pub line: u32,
+}
+
+/// Evaluation context for a program.
 pub struct EvalContext<'a> {
     pub templates: &'a HashMap<String, Template>,
-    /// Input-signal values passed in by the caller (already wired via
-    /// the parent's `comp.in <== expr;` sites).
-    pub input_signals: HashMap<String, i64>,
-    /// Numeric template arguments (e.g. `Sub(N)` with N bound to 4).
-    pub generic_args: Vec<i64>,
-    /// Compile-time `function` definitions, used to resolve
-    /// `Expr::Call(name, args)` references inside template / function
-    /// bodies.  Empty when the program has no functions.
+    /// The input signals of the main component.
+    pub input_signals: HashMap<String, Value>,
+    /// Template arguments (e.g. `Sub(N)` with N bound to 4).
+    pub generic_args: Vec<Value>,
     pub functions: &'a HashMap<String, Function>,
-    /// Bus type definitions keyed by bus name.  Looked up when the
-    /// evaluator hits a `Stmt::InputBusDecl` so it can seed the bus
-    /// variable as a `Value::Component { template: <bus_name>, signals }`
-    /// with each declared field defaulted to 0.  Field reads (`p.x`)
-    /// then resolve through the existing `Expr::Member` ->
-    /// `Value::Component` lookup path.  Empty when the program has no
-    /// bus definitions (the common case for pre-2.2 fixtures).
     pub buses: &'a HashMap<String, Bus>,
+    pub field: &'a Field,
 }
 
-/// Evaluation result for a template body — both the events produced
-/// and the final output-signal values that the parent can read back
-/// via `comp.signal`.
+/// One component of the evaluated circuit.
+#[derive(Debug, Clone)]
+pub struct Component {
+    pub template: String,
+    /// Name in the parent, e.g. `add5` or `subs[2]`.
+    pub name: String,
+    /// Full name as in the `.sym` file, e.g. `main.add5`. `None` inside an
+    /// anonymous component, whose name the compiler makes up.
+    pub path: Option<String>,
+    pub args: Vec<Value>,
+    /// Input signals in declaration order.
+    pub inputs: Vec<String>,
+    /// Output signals in declaration order.
+    pub outputs: Vec<String>,
+    /// Values of the input signals and, once it has run, the output signals.
+    pub signals: HashMap<String, Value>,
+    /// Input scalars that have no value yet.
+    pub missing_inputs: usize,
+    /// Whether the body has been entered.
+    pub started: bool,
+    pub events: Vec<EvalEvent>,
+}
+
+/// Evaluation result of the main component.
 pub struct EvalResult {
     pub events: Vec<EvalEvent>,
-    pub outputs: HashMap<String, i64>,
+    /// Output signals of the main component, by leaf name.
+    pub outputs: HashMap<String, BigUint>,
+    /// Every component; index 0 is the main one, whose events moved to
+    /// `events`.
+    pub components: Vec<Component>,
+    /// Every signal assignment, in execution order.
+    pub assigned: Vec<AssignedSignal>,
+    /// `None` when the program ran to its end.
+    pub stop: Option<Stop>,
 }
 
 /// Scan a template body for `signal * (signal - 1) === 0` constraint
@@ -1838,23 +1787,16 @@ pub struct EvalResult {
 /// such signals as `ValueRecord::Bool` rather than as generic
 /// `ValueRecord::Int`.  Recognises both `s * (s - 1) === 0` and the
 /// commuted form `(s - 1) * s === 0`.
-pub fn collect_boolean_signals(stmts: &[Stmt]) -> std::collections::HashSet<String> {
-    let mut out = std::collections::HashSet::new();
+pub fn collect_boolean_signals(stmts: &[Stmt]) -> HashSet<String> {
+    let mut out = HashSet::new();
     walk_for_boolean(stmts, &mut out);
     out
 }
 
-fn walk_for_boolean(stmts: &[Stmt], out: &mut std::collections::HashSet<String>) {
+fn walk_for_boolean(stmts: &[Stmt], out: &mut HashSet<String>) {
     for s in stmts {
         match s {
-            Stmt::Constraint { lhs, rhs, .. } => {
-                // Recognise `signal * (signal - 1) === 0` (or the
-                // commuted forms).  rhs must be the literal `0`.
-                let rhs_zero = matches!(rhs, Expr::Int(0))
-                    || matches!(rhs, Expr::Paren(b) if matches!(b.as_ref(), Expr::Int(0)));
-                if !rhs_zero {
-                    continue;
-                }
+            Stmt::Constraint { lhs, rhs, .. } if is_literal(rhs, 0) => {
                 if let Some(name) = bool_signal_from_mul_minus_one(lhs) {
                     out.insert(name);
                 }
@@ -1867,1549 +1809,1245 @@ fn walk_for_boolean(stmts: &[Stmt], out: &mut std::collections::HashSet<String>)
                 walk_for_boolean(then_block, out);
                 walk_for_boolean(else_block, out);
             }
-            Stmt::For { body, .. } => {
-                walk_for_boolean(body, out);
-            }
-            Stmt::While { body, .. } => {
-                walk_for_boolean(body, out);
-            }
+            Stmt::For { body, .. } | Stmt::While { body, .. } => walk_for_boolean(body, out),
             _ => {}
         }
     }
 }
 
-/// Walk a `<==` RHS expression and, if it directly reads back a
-/// sub-component's named output (`comp.out`, optionally wrapped in
-/// `Paren`), return the *last segment* of the read so the caller can
-/// look it up in the bool-signals set.  This is what propagates the
-/// Bool-ness from a sub-component's output through a parent's wire
-/// site `parent_out <== sub.boolsig;`.
-fn rhs_bool_signal_name(rhs: &Expr) -> Option<String> {
-    match rhs {
-        Expr::Member(_, name) => Some(name.clone()),
-        Expr::Paren(b) => rhs_bool_signal_name(b),
-        _ => None,
+fn strip_parens(e: &Expr) -> &Expr {
+    match e {
+        Expr::Paren(inner) => strip_parens(inner),
+        other => other,
     }
 }
 
-/// Match `s * (s - 1)` or `(s - 1) * s` (with optional parens around
-/// either operand) and return `Some(s)` for the inner identifier.
+fn is_literal(e: &Expr, value: u8) -> bool {
+    matches!(strip_parens(e), Expr::Int(n) if *n == BigUint::from(value))
+}
+
+/// Match `s * (s - 1)` or `(s - 1) * s` and return `s`.
 fn bool_signal_from_mul_minus_one(e: &Expr) -> Option<String> {
-    let strip = |x: &Expr| -> Expr {
-        match x {
-            Expr::Paren(b) => (**b).clone(),
-            other => other.clone(),
-        }
+    let Expr::Binary(BinOp::Mul, l, r) = strip_parens(e) else {
+        return None;
     };
-    if let Expr::Binary(BinOp::Mul, l, r) = e {
-        let l = strip(l);
-        let r = strip(r);
-        // s * (s - 1) ?
-        if let (Expr::Ident(s_l), Expr::Binary(BinOp::Sub, sub_l, sub_r)) = (&l, &r) {
-            if let (Expr::Ident(s_sub), Expr::Int(1)) = (sub_l.as_ref(), sub_r.as_ref()) {
-                if s_l == s_sub {
-                    return Some(s_l.clone());
-                }
-            }
-        }
-        // (s - 1) * s ?
-        if let (Expr::Binary(BinOp::Sub, sub_l, sub_r), Expr::Ident(s_r)) = (&l, &r) {
-            if let (Expr::Ident(s_sub), Expr::Int(1)) = (sub_l.as_ref(), sub_r.as_ref()) {
-                if s_r == s_sub {
-                    return Some(s_r.clone());
-                }
-            }
-        }
-    }
-    None
+    let minus_one = |e: &Expr| match strip_parens(e) {
+        Expr::Binary(BinOp::Sub, a, b) if is_literal(b, 1) => match strip_parens(a) {
+            Expr::Ident(name) => Some(name.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let ident = |e: &Expr| match strip_parens(e) {
+        Expr::Ident(name) => Some(name.clone()),
+        _ => None,
+    };
+    let (signal, other) = match (ident(l), ident(r)) {
+        (Some(name), None) => (name, minus_one(r)?),
+        (None, Some(name)) => (name, minus_one(l)?),
+        _ => return None,
+    };
+    (signal == other).then_some(signal)
 }
 
-/// Evaluate a template body from start to finish, producing events
-/// and a map of output-signal values.
-///
-/// Sub-component evaluations are folded into the env up-front via a
-/// pre-pass that walks the body collecting `<==`/`<--` wires to each
-/// declared component, then recursively evaluates the sub-template
-/// with those inputs.  The recursive evaluation's outputs are stored
-/// in the parent's `Value::Component { signals }` slot so subsequent
-/// reads like `sub.out` resolve to concrete integers — which is what
-/// the Circom witness calculator does at runtime.  Without this fold,
-/// `sub.out` reads back as `None` (the wires only populate inputs,
-/// not outputs), which is the bug that made every recorded
-/// intermediate output value surface as 0.
+/// Circuits and functions may nest deeply, and the evaluator recurses with
+/// them; it runs on a thread of its own with this much stack.
+const EVALUATOR_STACK: usize = 512 * 1024 * 1024;
+const MAX_CALL_DEPTH: usize = 2_000;
+/// Loop iterations in one evaluation. Circom unrolls every loop, so a circuit
+/// that compiles stays far below it.
+const MAX_ITERATIONS: usize = 50_000_000;
+const MAX_ARRAY_SCALARS: usize = 1 << 26;
+
+fn on_large_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .stack_size(EVALUATOR_STACK)
+            .spawn_scoped(scope, f)
+            .expect("the evaluator thread starts");
+        match worker.join() {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+}
+
+/// Evaluate a circuit whose main component is `template`.
 pub fn evaluate_template(template: &Template, ctx: &EvalContext) -> EvalResult {
-    if template.parse_error.is_some() {
-        return EvalResult {
+    on_large_stack(|| {
+        let mut run = Interpreter::new(ctx);
+        let stop = run.run_main(template).err();
+        let mut components = run.components;
+        let (events, outputs) = match components.first_mut() {
+            Some(main) => (
+                std::mem::take(&mut main.events),
+                main.outputs
+                    .iter()
+                    .filter_map(|name| Some(value_leaves(name, main.signals.get(name)?)))
+                    .flatten()
+                    .collect(),
+            ),
+            None => (Vec::new(), HashMap::new()),
+        };
+        EvalResult {
+            events,
+            outputs,
+            components,
+            assigned: run.assigned,
+            stop,
+        }
+    })
+}
+
+/// The input signals of a template with these arguments, in declaration
+/// order, each with the shape of its value.
+pub fn template_inputs(
+    template: &Template,
+    ctx: &EvalContext,
+) -> Result<Vec<(String, Value)>, String> {
+    on_large_stack(|| Interpreter::new(ctx).input_shapes(template, &ctx.generic_args)).map_err(
+        |stop| match stop {
+            Stop::Error(message) => message,
+            Stop::Violation(v) => v.text,
+        },
+    )
+}
+
+/// The values of the arguments in `component main = T(args);`.
+pub fn evaluate_main_args(main: &MainComponent, ctx: &EvalContext) -> Result<Vec<Value>, String> {
+    on_large_stack(|| {
+        let mut frame = Frame::new("main", &main.file);
+        frame.line = main.line;
+        let mut run = Interpreter::new(ctx);
+        let args = main.args.iter().map(|e| run.eval(&mut frame, e));
+        args.collect::<Result<Vec<_>, _>>()
+    })
+    .map_err(|stop| match stop {
+        Stop::Error(message) => message,
+        Stop::Violation(v) => v.text,
+    })
+}
+
+/// Error if `value` holds a signal that has no value yet.
+fn check_assigned(frame: &Frame, value: &Value) -> Result<(), Stop> {
+    match value {
+        Value::Unset => Err(frame.error("a signal is read before it has a value")),
+        Value::Array(items) | Value::Tuple(items) => {
+            items.iter().try_for_each(|v| check_assigned(frame, v))
+        }
+        Value::Bus { fields, .. } => fields
+            .iter()
+            .try_for_each(|(_, v)| check_assigned(frame, v)),
+        Value::Int(_) => Ok(()),
+        Value::EmptyComponent | Value::Component(_) => {
+            Err(frame.error("a component is used as a value"))
+        }
+    }
+}
+
+/// The variables and events of one running template or function.
+struct Frame {
+    /// Template or function name.
+    name: String,
+    file: std::path::PathBuf,
+    /// Line of the statement being executed.
+    line: u32,
+    scopes: Vec<HashMap<String, Value>>,
+    /// Index of the running component; `None` in a function.
+    component: Option<usize>,
+    events: Vec<EvalEvent>,
+}
+
+impl Frame {
+    fn new(name: &str, file: &std::path::Path) -> Self {
+        Frame {
+            name: name.to_string(),
+            file: file.to_path_buf(),
+            line: 0,
+            scopes: vec![HashMap::new()],
+            component: None,
             events: Vec::new(),
-            outputs: HashMap::new(),
-        };
-    }
-    // Install the function table for the duration of this evaluation
-    // so `Expr::Call(name, args)` inside `<==` RHS / `var` inits
-    // resolves against the program's `function` definitions.  The
-    // guard pops the binding when the function returns.
-    let _fns_guard = FnsGuard::install(ctx.functions);
-
-    // Discover Boolean-constrained signals across **every** template
-    // in the program so a Variable event whose LHS reads back a
-    // Bool-typed value (e.g. `nz_zero <== nz_a.out;` where IsNonZero
-    // declares `out * (out - 1) === 0`) emits a `Bool` ValueRecord
-    // rather than a generic `Int`.  This is the canonical Circom
-    // pattern used by IsZero / IsEqual / LessThan comparators in
-    // circomlib.  We compute the set across all templates (not just
-    // the current one) because the parent frame's `<==` line surfaces
-    // the value with a name that's distinct from any signal in the
-    // current template body — the bool flavour is carried by the
-    // sub-component's output declaration, not the parent's wire site.
-    let mut bool_signals = collect_boolean_signals(&template.body);
-    for t in ctx.templates.values() {
-        for n in collect_boolean_signals(&t.body) {
-            bool_signals.insert(n);
         }
     }
 
-    let mut env: HashMap<String, Value> = HashMap::new();
-
-    // Bind generic numeric parameters.
-    for (i, name) in template.generic_params.iter().enumerate() {
-        let v = ctx.generic_args.get(i).copied().unwrap_or(0);
-        env.insert(name.clone(), Value::Int(v));
-    }
-
-    // Pre-seed input signal values. Array elements arrive as `in[0]`.
-    for (name, value) in &ctx.input_signals {
-        if let Some((base, idx)) = split_indexed_name(name) {
-            let entry = env.entry(base).or_insert_with(|| Value::Array(Vec::new()));
-            if let Value::Array(arr) = entry {
-                if idx >= arr.len() {
-                    arr.resize(idx + 1, Value::Int(0));
-                }
-                arr[idx] = Value::Int(*value);
-            }
+    fn error(&self, message: impl AsRef<str>) -> Stop {
+        let message = message.as_ref();
+        if self.file.as_os_str().is_empty() {
+            Stop::Error(format!("line {}: {message}", self.line))
         } else {
-            env.insert(name.clone(), Value::Int(*value));
+            Stop::Error(format!("{}:{}: {message}", self.file.display(), self.line))
         }
     }
 
-    // Pre-seed bus-typed inputs as `Value::Component`-shaped slots so
-    // member reads (`p.x`, `p.y`) resolve through the existing
-    // `Expr::Member` -> `Value::Component` lookup path.  Each declared
-    // field defaults to 0 (matching the witness calculator's default
-    // for unset inputs — the recorder doesn't have a JSON-input wiring
-    // mechanism today, so every bus field starts at 0 just like every
-    // scalar `signal input` does).  Bus fields whose type isn't in
-    // `ctx.buses` (e.g. forward-declared, in an included file the
-    // recorder didn't scan, or the program forgot the `bus` keyword)
-    // are seeded as empty Components so reads still return None
-    // gracefully rather than panicking.
-    for stmt in &template.body {
-        if let Stmt::InputBusDecl { name, bus_type, .. } = stmt {
-            let mut signals: HashMap<String, i64> = HashMap::new();
-            if let Some(bus) = ctx.buses.get(bus_type) {
-                for field in &bus.fields {
-                    signals.insert(field.clone(), 0);
-                }
-            }
-            env.insert(
-                name.clone(),
-                Value::Component {
-                    template: bus_type.clone(),
-                    signals,
-                },
-            );
-        }
+    fn push_event(&mut self, kind: EvalEventKind) {
+        self.events.push(EvalEvent {
+            line: self.line,
+            kind,
+        });
     }
 
-    // ------------------------------------------------------------------
-    // Pre-pass: walk the body in source order.  When a sub-component
-    // declaration appears, record it.  When a wire to a sub-component
-    // appears, evaluate the RHS *now* against the current env (which
-    // already contains every previously-declared / -evaluated
-    // sub-component's outputs).  Once we reach the end of the body —
-    // or the start of the next sibling block that "uses" a
-    // sub-component's output — eagerly evaluate any pending
-    // sub-components so subsequent reads of `comp.signal` resolve to
-    // concrete integers.
-    //
-    // Circom's "wires before use" rule guarantees that by the time
-    // the parent body references `compX.signal`, every wire targeting
-    // `compX.in` has already been visited.  We trigger evaluation
-    // lazily on first read of any output of a component (see
-    // `eval_expr` for `Expr::Member`).
-    // ------------------------------------------------------------------
-    // Pre-pass: walk the body in source order so intermediate `var` and
-    // `signal` assignments feed chained sub-components accurately (e.g.
-    // `batch_total <== ledger.total_payout; vault.batch_total <== batch_total;`).
-    let mut prepass_env = env.clone();
-    let mut comp_decls: Vec<(String, String, Vec<i64>)> = Vec::new();
-    let mut comp_wires_exprs: HashMap<String, Vec<(String, Expr)>> = HashMap::new();
-    collect_components_with_wires(
-        &template.body,
-        &mut prepass_env,
-        &mut comp_decls,
-        &mut comp_wires_exprs,
-    );
+    fn declare(&mut self, name: &str, value: Value) {
+        self.scopes
+            .last_mut()
+            .expect("a frame has a scope")
+            .insert(name.to_string(), value);
+    }
 
-    let comp_meta: HashMap<String, (String, Vec<i64>)> = comp_decls
-        .iter()
-        .map(|(n, t, a)| (n.clone(), (t.clone(), a.clone())))
-        .collect();
-    let mut evaluated_comps: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut wired_counts: HashMap<String, usize> = HashMap::new();
-    let expected_wire_counts: HashMap<String, usize> = comp_wires_exprs
-        .iter()
-        .map(|(k, v)| (k.clone(), v.len()))
-        .collect();
+    fn get(&self, name: &str) -> Option<&Value> {
+        self.scopes.iter().rev().find_map(|s| s.get(name))
+    }
 
-    let eval_component_now =
-        |comp_name: &str,
-         env_map: &mut HashMap<String, Value>,
-         evaluated: &mut std::collections::HashSet<String>| {
-            if evaluated.contains(comp_name) {
-                return;
+    fn get_mut(&mut self, name: &str) -> Option<&mut Value> {
+        self.scopes.iter_mut().rev().find_map(|s| s.get_mut(name))
+    }
+}
+
+/// One step from a value to a part of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Access {
+    Index(usize),
+    Member(String),
+}
+
+/// A variable or signal, or a part of one: `x`, `x[2]`, `comp.in[0]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Place {
+    root: String,
+    path: Vec<Access>,
+}
+
+fn write_path(out: &mut String, path: &[Access]) {
+    for access in path {
+        match access {
+            Access::Index(i) => out.push_str(&format!("[{i}]")),
+            Access::Member(name) => {
+                out.push('.');
+                out.push_str(name);
             }
-            evaluated.insert(comp_name.to_string());
-            let Some((template_name, args)) = comp_meta.get(comp_name) else {
-                return;
-            };
-            let Some(child_template) = ctx.templates.get(template_name) else {
-                env_map.insert(
-                    comp_name.to_string(),
-                    Value::Component {
-                        template: template_name.clone(),
-                        signals: HashMap::new(),
-                    },
-                );
-                return;
-            };
-            let mut inputs: HashMap<String, i64> = HashMap::new();
-            if let Some(wires) = comp_wires_exprs.get(comp_name) {
-                for (signal, expr) in wires {
-                    let v = eval_expr(expr, env_map)
-                        .and_then(|v| v.as_int())
-                        .unwrap_or(0);
-                    inputs.insert(signal.clone(), v);
-                }
+        }
+    }
+}
+
+impl Place {
+    fn text(&self) -> String {
+        let mut out = self.root.clone();
+        write_path(&mut out, &self.path);
+        out
+    }
+}
+
+/// Follow `path` inside a value that holds no component.
+fn part_mut<'v>(mut value: &'v mut Value, path: &[Access]) -> Result<&'v mut Value, String> {
+    for access in path {
+        value = match (value, access) {
+            (Value::Array(items), Access::Index(i)) => {
+                let len = items.len();
+                items
+                    .get_mut(*i)
+                    .ok_or_else(|| format!("index {i} is outside an array of {len}"))?
             }
-            let child_ctx = EvalContext {
-                templates: ctx.templates,
-                input_signals: inputs.clone(),
-                generic_args: args.clone(),
-                functions: ctx.functions,
-                buses: ctx.buses,
-            };
-            let child_result = evaluate_template(child_template, &child_ctx);
-            let mut signals = inputs;
-            for (k, v) in child_result.outputs {
-                signals.insert(k, v);
-            }
-            env_map.insert(
-                comp_name.to_string(),
-                Value::Component {
-                    template: template_name.clone(),
-                    signals,
-                },
-            );
+            (Value::Bus { bus, fields }, Access::Member(name)) => fields
+                .iter_mut()
+                .find(|(field, _)| field == name)
+                .map(|(_, v)| v)
+                .ok_or_else(|| format!("bus `{bus}` has no field `{name}`"))?,
+            _ => return Err("the assignment target has another shape".to_string()),
         };
+    }
+    Ok(value)
+}
 
-    // Walk top-level statements in source order, evaluating vars/signals and
-    // triggering each sub-component as soon as its last wire is seen (or
-    // immediately for 0-input components).
-    let mut work_env = env.clone();
-    for stmt in &template.body {
+/// Write `value` over `target`. Signals take a value once and of exactly
+/// their shape; a shorter array may overwrite the start of a `var` array.
+fn write_value(target: &mut Value, value: Value, is_signal: bool) -> Result<(), String> {
+    match (target, value) {
+        (_, Value::Unset) => Err("the assigned value uses a signal that has no value yet".into()),
+        (Value::Array(items), Value::Array(values)) => {
+            if values.len() > items.len() || (is_signal && values.len() != items.len()) {
+                return Err(format!(
+                    "an array of {} is assigned to an array of {}",
+                    values.len(),
+                    items.len()
+                ));
+            }
+            for (item, value) in items.iter_mut().zip(values) {
+                write_value(item, value, is_signal)?;
+            }
+            Ok(())
+        }
+        (Value::Bus { fields, .. }, Value::Bus { fields: values, .. })
+            if fields.len() == values.len() =>
+        {
+            for ((_, item), (_, value)) in fields.iter_mut().zip(values) {
+                write_value(item, value, is_signal)?;
+            }
+            Ok(())
+        }
+        (Value::Int(_), Value::Int(_)) if is_signal => {
+            Err("the signal already has a value".to_string())
+        }
+        (target @ (Value::Int(_) | Value::Unset), value @ Value::Int(_)) => {
+            *target = value;
+            Ok(())
+        }
+        _ => Err("the assigned value has another shape than its target".to_string()),
+    }
+}
+
+enum Flow {
+    Next,
+    Return(Value),
+}
+
+struct Interpreter<'a> {
+    ctx: &'a EvalContext<'a>,
+    components: Vec<Component>,
+    assigned: Vec<AssignedSignal>,
+    /// Signals constrained to {0,1}, per template.
+    booleans: HashMap<&'a str, HashSet<String>>,
+    iterations: usize,
+    call_depth: usize,
+}
+
+impl<'a> Interpreter<'a> {
+    fn new(ctx: &'a EvalContext<'a>) -> Self {
+        Interpreter {
+            ctx,
+            components: Vec::new(),
+            assigned: Vec::new(),
+            booleans: ctx
+                .templates
+                .values()
+                .map(|t| (t.name.as_str(), collect_boolean_signals(&t.body)))
+                .collect(),
+            iterations: 0,
+            call_depth: 0,
+        }
+    }
+
+    // ---- Components ----
+
+    fn run_main(&mut self, template: &Template) -> Result<(), Stop> {
+        let mut frame = Frame::new("main", &template.file);
+        frame.line = template.line;
+        let args = self.ctx.generic_args.clone();
+        let id = self.instantiate(
+            &frame,
+            template,
+            args,
+            "main".to_string(),
+            Some("main".to_string()),
+        )?;
+        for name in self.components[id].inputs.clone() {
+            let Some(value) = self.ctx.input_signals.get(&name) else {
+                return Err(frame.error(format!("input signal `{name}` has no value")));
+            };
+            let target = self.components[id].signals.get_mut(&name);
+            write_value(target.expect("declared input"), value.clone(), true)
+                .map_err(|e| frame.error(format!("input signal `{name}`: {e}")))?;
+            self.note_assigned(Some("main"), &name, value, 0);
+        }
+        self.run_component(id)
+    }
+
+    /// Create a component. The caller runs it once it has all its inputs.
+    fn instantiate(
+        &mut self,
+        frame: &Frame,
+        template: &Template,
+        args: Vec<Value>,
+        name: String,
+        path: Option<String>,
+    ) -> Result<usize, Stop> {
+        if let Some(error) = &template.parse_error {
+            return Err(Stop::Error(error.clone()));
+        }
+        if args.len() != template.generic_params.len() {
+            return Err(frame.error(format!(
+                "template `{}` takes {} arguments, got {}",
+                template.name,
+                template.generic_params.len(),
+                args.len()
+            )));
+        }
+        let shapes = self.input_shapes(template, &args)?;
+        self.components.push(Component {
+            template: template.name.clone(),
+            name,
+            path,
+            args,
+            inputs: shapes.iter().map(|(name, _)| name.clone()).collect(),
+            outputs: Vec::new(),
+            missing_inputs: shapes.iter().map(|(_, shape)| leaf_count(shape)).sum(),
+            signals: shapes.into_iter().collect(),
+            started: false,
+            events: Vec::new(),
+        });
+        Ok(self.components.len() - 1)
+    }
+
+    /// The input signals of a template, found without running it: only the
+    /// statements that compute array sizes are executed.
+    fn input_shapes(
+        &mut self,
+        template: &Template,
+        args: &[Value],
+    ) -> Result<Vec<(String, Value)>, Stop> {
+        if let Some(error) = &template.parse_error {
+            return Err(Stop::Error(error.clone()));
+        }
+        let mut frame = Frame::new(&template.name, &template.file);
+        for (name, value) in template.generic_params.iter().zip(args) {
+            frame.declare(name, value.clone());
+        }
+        let mut shapes = Vec::new();
+        let is_input = |s: &Stmt| {
+            matches!(
+                s,
+                Stmt::InputBusDecl { .. }
+                    | Stmt::SignalDecl {
+                        kind: SignalKind::Input,
+                        ..
+                    }
+            )
+        };
+        let end = template
+            .body
+            .iter()
+            .rposition(is_input)
+            .map_or(0, |last| last + 1);
+        for stmt in &template.body[..end] {
+            match stmt {
+                Stmt::InputBusDecl {
+                    line,
+                    name,
+                    bus_type,
+                } => {
+                    frame.line = *line;
+                    let Some(bus) = self.ctx.buses.get(bus_type) else {
+                        return Err(frame.error(format!("unknown bus `{bus_type}`")));
+                    };
+                    let fields = bus.fields.iter().map(|f| (f.clone(), Value::Unset));
+                    shapes.push((
+                        name.clone(),
+                        Value::Bus {
+                            bus: bus_type.clone(),
+                            fields: fields.collect(),
+                        },
+                    ));
+                }
+                Stmt::SignalDecl {
+                    line,
+                    name,
+                    kind: SignalKind::Input,
+                    dims,
+                } => {
+                    frame.line = *line;
+                    shapes.push((name.clone(), self.shape(&mut frame, dims, Value::Unset)?));
+                }
+                other => {
+                    if !only_variables(other) || self.exec(&mut frame, other).is_err() {
+                        // A size that depends on one of these is an error.
+                        forget_assigned(other, &mut frame);
+                    }
+                }
+            }
+        }
+        Ok(shapes)
+    }
+
+    fn run_component(&mut self, id: usize) -> Result<(), Stop> {
+        let ctx = self.ctx;
+        let component = &mut self.components[id];
+        component.started = true;
+        let template = &ctx.templates[&component.template];
+        let mut frame = Frame::new(&template.name, &template.file);
+        frame.component = Some(id);
+        for (name, value) in template.generic_params.iter().zip(&component.args) {
+            frame.declare(name, value.clone());
+        }
+        for (name, value) in &component.signals {
+            frame.declare(name, value.clone());
+        }
+        let result = self.exec_all(&mut frame, &template.body);
+        let component = &mut self.components[id];
+        component.events = std::mem::take(&mut frame.events);
+        for name in &component.outputs {
+            if let Some(value) = frame.get(name) {
+                component.signals.insert(name.clone(), value.clone());
+            }
+        }
+        result?;
+        // Circom refuses a circuit that leaves an input unassigned.
+        for value in frame.scopes.iter().flat_map(HashMap::values) {
+            if let Some(name) = self.waiting_component(value) {
+                return Err(frame.error(format!("component `{name}` never got all its inputs")));
+            }
+        }
+        Ok(())
+    }
+
+    fn waiting_component(&self, value: &Value) -> Option<String> {
+        match value {
+            Value::Component(id) if !self.components[*id].started => {
+                Some(self.components[*id].name.clone())
+            }
+            Value::Array(items) => items.iter().find_map(|v| self.waiting_component(v)),
+            _ => None,
+        }
+    }
+
+    fn note_assigned(&mut self, owner: Option<&str>, name: &str, value: &Value, line: u32) {
+        if let Some(owner) = owner {
+            for (name, value) in value_leaves(&format!("{owner}.{name}"), value) {
+                self.assigned.push(AssignedSignal { name, value, line });
+            }
+        }
+    }
+
+    // ---- Statements ----
+
+    fn exec_all(&mut self, frame: &mut Frame, stmts: &[Stmt]) -> Result<Flow, Stop> {
+        for stmt in stmts {
+            if let Flow::Return(value) = self.exec(frame, stmt)? {
+                return Ok(Flow::Return(value));
+            }
+        }
+        Ok(Flow::Next)
+    }
+
+    fn exec_block(&mut self, frame: &mut Frame, stmts: &[Stmt]) -> Result<Flow, Stop> {
+        frame.scopes.push(HashMap::new());
+        let flow = self.exec_all(frame, stmts);
+        // After an error the scope stays: the outer frame reads outputs from it.
+        if flow.is_ok() {
+            frame.scopes.pop();
+        }
+        flow
+    }
+
+    fn count_iteration(&mut self, frame: &Frame) -> Result<(), Stop> {
+        self.iterations += 1;
+        if self.iterations > MAX_ITERATIONS {
+            return Err(frame.error(format!("more than {MAX_ITERATIONS} loop iterations")));
+        }
+        Ok(())
+    }
+
+    fn exec(&mut self, frame: &mut Frame, stmt: &Stmt) -> Result<Flow, Stop> {
         match stmt {
             Stmt::VarDecl {
-                name, init, dims, ..
-            } => {
-                work_env.insert(name.clone(), bind_var(name, init.as_ref(), dims, &work_env));
-            }
-            Stmt::ComponentDecl { name, .. } => {
-                if expected_wire_counts.get(name).copied().unwrap_or(0) == 0 {
-                    eval_component_now(name, &mut work_env, &mut evaluated_comps);
-                }
-            }
-            Stmt::Assign { lhs, rhs, .. } => {
-                if let Expr::Member(comp_box, _sig) = lhs {
-                    if let Expr::Ident(comp_name) = comp_box.as_ref() {
-                        let cnt = wired_counts.entry(comp_name.clone()).or_insert(0);
-                        *cnt += 1;
-                        if *cnt >= expected_wire_counts.get(comp_name).copied().unwrap_or(0) {
-                            eval_component_now(comp_name, &mut work_env, &mut evaluated_comps);
-                        }
-                        continue;
-                    }
-                }
-                if let Expr::Index(member_box, _) = lhs {
-                    if let Expr::Member(comp_box, _) = member_box.as_ref() {
-                        if let Expr::Ident(comp_name) = comp_box.as_ref() {
-                            let cnt = wired_counts.entry(comp_name.clone()).or_insert(0);
-                            *cnt += 1;
-                            if *cnt >= expected_wire_counts.get(comp_name).copied().unwrap_or(0) {
-                                eval_component_now(comp_name, &mut work_env, &mut evaluated_comps);
-                            }
-                            continue;
-                        }
-                    }
-                }
-                apply_assignment(lhs, rhs, &mut work_env);
-            }
-            _ => {}
-        }
-    }
-    // Evaluate any remaining sub-components (e.g. wired inside loops or array components).
-    for (comp_name, _, _) in &comp_decls {
-        eval_component_now(comp_name, &mut work_env, &mut evaluated_comps);
-    }
-    // Copy evaluated sub-components into the main pass `env` (leaving parent
-    // vars/signals to be freshly computed by `eval_block`).
-    for (comp_name, _, _) in &comp_decls {
-        if let Some(val) = work_env.get(comp_name) {
-            env.insert(comp_name.clone(), val.clone());
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Second pass: produce the user-visible event stream.  Sub-component
-    // outputs are already cached in the env, so wire RHS expressions
-    // like `mul2.in <== add5.y` resolve correctly.
-    // ------------------------------------------------------------------
-    let mut events = Vec::new();
-    eval_block(&template.body, &mut env, &mut events, ctx, &bool_signals);
-
-    // Collect output-signal values from the env so the caller can
-    // expose them via `comp.signal`.
-    let mut outputs = HashMap::new();
-    for stmt in &template.body {
-        if let Stmt::SignalDecl {
-            name,
-            kind: SignalKind::Output,
-            ..
-        } = stmt
-        {
-            match env.get(name) {
-                Some(Value::Array(items)) => {
-                    for (i, item) in items.iter().enumerate() {
-                        outputs.insert(format!("{name}[{i}]"), item.as_int().unwrap_or(0));
-                    }
-                }
-                Some(v) => {
-                    outputs.insert(name.clone(), v.as_int().unwrap_or(0));
-                }
-                None => {
-                    outputs.insert(name.clone(), 0);
-                }
-            }
-        }
-    }
-
-    EvalResult { events, outputs }
-}
-
-/// Pre-pass walker: collects sub-component declarations and their
-/// wire expressions in source order.  Wires are stored as
-/// unevaluated `Expr`s so the caller can evaluate each one *after*
-/// all previously-declared siblings have already been recursively
-/// evaluated — that's how a wire of the shape
-/// `mul2.in <== add5.y` gets a non-zero value (the read of
-/// `add5.y` needs add5's body to have been folded into the env
-/// first).
-fn collect_components_with_wires(
-    stmts: &[Stmt],
-    env: &mut HashMap<String, Value>,
-    comp_decls: &mut Vec<(String, String, Vec<i64>)>,
-    comp_wires: &mut HashMap<String, Vec<(String, Expr)>>,
-) {
-    for s in stmts {
-        match s {
-            Stmt::ComponentDecl {
+                line,
                 name,
-                template,
-                args,
-                ..
-            } => {
-                let arg_vals: Vec<i64> = args
-                    .iter()
-                    .map(|e| eval_expr(e, env).and_then(|v| v.as_int()).unwrap_or(0))
-                    .collect();
-                comp_decls.push((name.clone(), template.clone(), arg_vals));
-                env.insert(
-                    name.clone(),
-                    Value::Component {
-                        template: template.clone(),
-                        signals: HashMap::new(),
-                    },
-                );
-            }
-            Stmt::ComponentArrayDecl { name, dims, .. } => {
-                // Pre-allocate the array slot with empty Component
-                // values; each ComponentArrayAssign below will
-                // populate one slot.  Only the first dimension is
-                // used today.
-                let n = dims
-                    .first()
-                    .and_then(|e| eval_expr(e, env).and_then(|v| v.as_int()))
-                    .unwrap_or(0) as usize;
-                env.insert(
-                    name.clone(),
-                    Value::Array(
-                        (0..n)
-                            .map(|_| Value::Component {
-                                template: String::new(),
-                                signals: HashMap::new(),
-                            })
-                            .collect(),
-                    ),
-                );
-            }
-            Stmt::ComponentArrayAssign {
-                name,
-                index,
-                template,
-                args,
-                ..
-            } => {
-                let idx = eval_expr(index, env).and_then(|v| v.as_int()).unwrap_or(0);
-                let synthetic = format!("{name}[{idx}]");
-                let arg_vals: Vec<i64> = args
-                    .iter()
-                    .map(|e| eval_expr(e, env).and_then(|v| v.as_int()).unwrap_or(0))
-                    .collect();
-                comp_decls.push((synthetic.clone(), template.clone(), arg_vals));
-                env.insert(
-                    synthetic,
-                    Value::Component {
-                        template: template.clone(),
-                        signals: HashMap::new(),
-                    },
-                );
-            }
-            Stmt::Assign { lhs, rhs, op, .. } => {
-                if matches!(op, AssignOp::SignalAssign | AssignOp::SignalAssignConstrain) {
-                    if let Expr::Member(box_lhs, signal) = lhs {
-                        // Wire to a scalar component: `comp.signal <== expr;`
-                        if let Expr::Ident(comp_name) = box_lhs.as_ref() {
-                            comp_wires
-                                .entry(comp_name.clone())
-                                .or_default()
-                                .push((signal.clone(), rhs.clone()));
-                            continue;
-                        }
-                        // Wire to a component-array element:
-                        // `arr[i].signal <== expr;` — resolve the
-                        // index against the current env so we route
-                        // the wire to the right synthetic
-                        // "arr[<idx>]" component slot.
-                        if let Expr::Index(arr_box, idx_expr) = box_lhs.as_ref() {
-                            if let Expr::Ident(arr_name) = arr_box.as_ref() {
-                                let idx = eval_expr(idx_expr, env)
-                                    .and_then(|v| v.as_int())
-                                    .unwrap_or(0);
-                                let synthetic = format!("{arr_name}[{idx}]");
-                                comp_wires
-                                    .entry(synthetic)
-                                    .or_default()
-                                    .push((signal.clone(), rhs.clone()));
-                                continue;
-                            }
-                        }
-                    }
-                    // `comp.in[0] <== expr;`
-                    if let Expr::Index(member_box, idx_expr) = lhs {
-                        if let Expr::Member(comp_box, signal) = member_box.as_ref() {
-                            if let Expr::Ident(comp_name) = comp_box.as_ref() {
-                                let idx = eval_expr(idx_expr, env)
-                                    .and_then(|v| v.as_int())
-                                    .unwrap_or(0);
-                                comp_wires
-                                    .entry(comp_name.clone())
-                                    .or_default()
-                                    .push((format!("{signal}[{idx}]"), rhs.clone()));
-                                continue;
-                            }
-                        }
-                    }
-                }
-                apply_assignment(lhs, rhs, env);
-            }
-            Stmt::VarDecl {
-                name, init, dims, ..
-            } => {
-                env.insert(name.clone(), bind_var(name, init.as_ref(), dims, env));
-            }
-            Stmt::SignalDecl { name, dims, .. } => {
-                if dims.is_empty() {
-                    if !env.contains_key(name) {
-                        env.insert(name.clone(), Value::UnsetSignal);
-                    }
-                } else if !matches!(env.get(name), Some(Value::Array(_))) {
-                    let n = dims
-                        .first()
-                        .and_then(|e| eval_expr(e, env).and_then(|v| v.as_int()))
-                        .unwrap_or(0) as usize;
-                    env.insert(name.clone(), Value::Array(vec![Value::Int(0); n]));
-                }
-            }
-            Stmt::If {
-                cond,
-                then_block,
-                else_block,
-                ..
-            } => {
-                let c = eval_expr(cond, env).and_then(|v| v.as_int()).unwrap_or(0);
-                if c != 0 {
-                    collect_components_with_wires(then_block, env, comp_decls, comp_wires);
-                } else {
-                    collect_components_with_wires(else_block, env, comp_decls, comp_wires);
-                }
-            }
-            Stmt::While { cond, body, .. } => {
-                let mut iterations = 0usize;
-                while iterations < 10_000 {
-                    let c = eval_expr(cond, env).and_then(|v| v.as_int()).unwrap_or(0);
-                    if c == 0 {
-                        break;
-                    }
-                    collect_components_with_wires(body, env, comp_decls, comp_wires);
-                    iterations += 1;
-                }
-            }
-            Stmt::For {
                 init,
-                cond,
-                update,
-                body,
-                ..
+                dims,
             } => {
-                let mut init_evt = Vec::new();
-                let empty_fns = HashMap::new();
-                let empty_buses = HashMap::new();
-                let empty_bool: std::collections::HashSet<String> =
-                    std::collections::HashSet::new();
-                let empty_ctx = EvalContext {
-                    templates: &HashMap::new(),
-                    input_signals: HashMap::new(),
-                    generic_args: Vec::new(),
-                    functions: &empty_fns,
-                    buses: &empty_buses,
+                frame.line = *line;
+                let init = init.as_ref().map(|e| self.eval(frame, e)).transpose()?;
+                let zero = Value::Int(BigUint::ZERO);
+                let value = match init {
+                    Some(value) if dims.is_empty() => {
+                        check_assigned(frame, &value)?;
+                        value
+                    }
+                    init => {
+                        let mut value = self.shape(frame, dims, zero)?;
+                        if let Some(init) = init {
+                            write_value(&mut value, init, false).map_err(|e| frame.error(e))?;
+                        }
+                        value
+                    }
                 };
-                eval_stmt(init, env, &mut init_evt, &empty_ctx, &empty_bool);
-                let mut iterations = 0usize;
-                while iterations < 10_000 {
-                    let c = eval_expr(cond, env).and_then(|v| v.as_int()).unwrap_or(0);
-                    if c == 0 {
-                        break;
-                    }
-                    collect_components_with_wires(body, env, comp_decls, comp_wires);
-                    let mut update_evt = Vec::new();
-                    eval_stmt(update, env, &mut update_evt, &empty_ctx, &empty_bool);
-                    iterations += 1;
-                }
+                self.emit_value(frame, name, &value, false);
+                frame.declare(name, value);
             }
-            _ => {}
-        }
-    }
-}
-
-/// Pre-pass walker (legacy entry point): mirrors the second-pass
-/// control flow but only surfaces sub-component declarations and the
-/// wires that target them as already-evaluated integers.  Kept for
-/// callers / tests that need a simple "collect everything I see"
-/// view; the structured evaluator now drives sub-component
-/// instantiation through `collect_components_with_wires`.
-#[allow(dead_code, clippy::only_used_in_recursion)]
-fn collect_components(
-    stmts: &[Stmt],
-    env: &mut HashMap<String, Value>,
-    events: &mut Vec<EvalEvent>,
-    comp_decls: &mut Vec<(String, String, Vec<i64>)>,
-    comp_wires: &mut HashMap<String, HashMap<String, i64>>,
-) {
-    for s in stmts {
-        match s {
-            Stmt::ComponentDecl {
+            Stmt::InputBusDecl { line, .. } => {
+                frame.line = *line;
+                frame.push_event(EvalEventKind::Step);
+            }
+            Stmt::SignalDecl {
+                line,
                 name,
-                template,
-                args,
-                ..
+                kind,
+                dims,
             } => {
-                let arg_vals: Vec<i64> = args
-                    .iter()
-                    .map(|e| eval_expr(e, env).and_then(|v| v.as_int()).unwrap_or(0))
-                    .collect();
-                comp_decls.push((name.clone(), template.clone(), arg_vals));
-                env.insert(
-                    name.clone(),
-                    Value::Component {
-                        template: template.clone(),
-                        signals: HashMap::new(),
-                    },
-                );
-            }
-            Stmt::Assign { lhs, rhs, op, .. } => {
-                if matches!(op, AssignOp::SignalAssign | AssignOp::SignalAssignConstrain) {
-                    if let Expr::Member(box_lhs, signal) = lhs {
-                        if let Expr::Ident(comp_name) = box_lhs.as_ref() {
-                            let value = eval_expr(rhs, env).and_then(|v| v.as_int()).unwrap_or(0);
-                            comp_wires
-                                .entry(comp_name.clone())
-                                .or_default()
-                                .insert(signal.clone(), value);
-                            continue;
+                frame.line = *line;
+                if *kind == SignalKind::Input {
+                    // A scalar input shows its value here; the elements of an
+                    // array input are in the arguments of the call.
+                    match frame.get(name).cloned() {
+                        Some(value @ Value::Int(_)) => {
+                            let is_bool = self.is_boolean(frame, name);
+                            self.emit_value(frame, name, &value, is_bool);
                         }
-                    }
-                }
-                // Non-wire assignment — apply to env so subsequent
-                // reads see the updated value.
-                apply_assignment(lhs, rhs, env);
-            }
-            Stmt::VarDecl {
-                name, init, dims, ..
-            } => {
-                env.insert(name.clone(), bind_var(name, init.as_ref(), dims, env));
-            }
-            Stmt::SignalDecl { name, dims, .. } => {
-                if dims.is_empty() {
-                    if !env.contains_key(name) {
-                        env.insert(name.clone(), Value::UnsetSignal);
+                        _ => frame.push_event(EvalEventKind::Step),
                     }
                 } else {
-                    let n = dims
-                        .first()
-                        .and_then(|e| eval_expr(e, env).and_then(|v| v.as_int()))
-                        .unwrap_or(0) as usize;
-                    env.insert(name.clone(), Value::Array(vec![Value::Int(0); n]));
+                    let value = self.shape(frame, dims, Value::Unset)?;
+                    frame.declare(name, value);
+                    if let (SignalKind::Output, Some(id)) = (kind, frame.component) {
+                        self.components[id].outputs.push(name.clone());
+                    }
+                    frame.push_event(EvalEventKind::Step);
+                }
+            }
+            Stmt::Assign { line, op, lhs, rhs } => {
+                frame.line = *line;
+                self.exec_assign(frame, op, lhs, rhs)?;
+            }
+            Stmt::Constraint { line, lhs, rhs } => {
+                frame.line = *line;
+                frame.push_event(EvalEventKind::Step);
+                let left = self.eval(frame, lhs)?;
+                let right = self.eval(frame, rhs)?;
+                check_assigned(frame, &left)?;
+                check_assigned(frame, &right)?;
+                let left = value_leaves("", &left);
+                let right = value_leaves("", &right);
+                if left.len() != right.len() {
+                    return Err(frame.error("the two sides of `===` have different sizes"));
+                }
+                for ((_, l), (_, r)) in left.iter().zip(&right) {
+                    if l != r {
+                        return Err(violation(frame, format!("line {line}: lhs={l} != rhs={r}")));
+                    }
                 }
             }
             Stmt::If {
+                line,
                 cond,
                 then_block,
                 else_block,
-                ..
             } => {
-                let c = eval_expr(cond, env).and_then(|v| v.as_int()).unwrap_or(0);
-                if c != 0 {
-                    collect_components(then_block, env, events, comp_decls, comp_wires);
+                frame.line = *line;
+                frame.push_event(EvalEventKind::Step);
+                let block = if self.is_true(frame, cond)? {
+                    then_block
                 } else {
-                    collect_components(else_block, env, events, comp_decls, comp_wires);
-                }
+                    else_block
+                };
+                return self.exec_block(frame, block);
             }
+            Stmt::While { line, cond, body } => loop {
+                frame.line = *line;
+                if !self.is_true(frame, cond)? {
+                    break;
+                }
+                self.count_iteration(frame)?;
+                frame.push_event(EvalEventKind::Step);
+                if let Flow::Return(value) = self.exec_block(frame, body)? {
+                    return Ok(Flow::Return(value));
+                }
+            },
             Stmt::For {
+                line,
                 init,
                 cond,
                 update,
                 body,
-                ..
             } => {
-                let mut init_evt = Vec::new();
-                let empty_fns = HashMap::new();
-                let empty_buses = HashMap::new();
-                let empty_bool: std::collections::HashSet<String> =
-                    std::collections::HashSet::new();
-                eval_stmt(
-                    init,
-                    env,
-                    &mut init_evt,
-                    &EvalContext {
-                        templates: &HashMap::new(),
-                        input_signals: HashMap::new(),
-                        generic_args: Vec::new(),
-                        functions: &empty_fns,
-                        buses: &empty_buses,
-                    },
-                    &empty_bool,
-                );
-                let mut iterations = 0usize;
-                while iterations < 10_000 {
-                    let c = eval_expr(cond, env).and_then(|v| v.as_int()).unwrap_or(0);
-                    if c == 0 {
+                frame.scopes.push(HashMap::new());
+                self.exec_silently(frame, init)?;
+                loop {
+                    frame.line = *line;
+                    if !self.is_true(frame, cond)? {
                         break;
                     }
-                    collect_components(body, env, events, comp_decls, comp_wires);
-                    let mut update_evt = Vec::new();
-                    eval_stmt(
-                        update,
-                        env,
-                        &mut update_evt,
-                        &EvalContext {
-                            templates: &HashMap::new(),
-                            input_signals: HashMap::new(),
-                            generic_args: Vec::new(),
-                            functions: &empty_fns,
-                            buses: &empty_buses,
-                        },
-                        &empty_bool,
-                    );
-                    iterations += 1;
+                    self.count_iteration(frame)?;
+                    // One event per iteration at the `for` line, so that the
+                    // debugger sees the back-edge of the loop.
+                    let index = match init.as_ref() {
+                        Stmt::VarDecl { name, .. } => frame.get(name).cloned().map(|v| (name, v)),
+                        _ => None,
+                    };
+                    match index {
+                        Some((name, value)) => self.emit_value(frame, name, &value, false),
+                        None => frame.push_event(EvalEventKind::Step),
+                    }
+                    if let Flow::Return(value) = self.exec_block(frame, body)? {
+                        return Ok(Flow::Return(value));
+                    }
+                    self.exec_silently(frame, update)?;
+                }
+                frame.scopes.pop();
+            }
+            Stmt::ComponentDecl {
+                line,
+                name,
+                template,
+                args,
+            } => {
+                frame.line = *line;
+                frame.declare(name, Value::EmptyComponent);
+                let place = Place {
+                    root: name.clone(),
+                    path: Vec::new(),
+                };
+                self.assign_component(frame, place, template, args)?;
+            }
+            Stmt::ComponentPlaceholder { line, name } => {
+                frame.line = *line;
+                frame.declare(name, Value::EmptyComponent);
+                frame.push_event(EvalEventKind::Step);
+            }
+            Stmt::ComponentArrayDecl { line, name, dims } => {
+                frame.line = *line;
+                let value = self.shape(frame, dims, Value::EmptyComponent)?;
+                frame.declare(name, value);
+                frame.push_event(EvalEventKind::Step);
+            }
+            Stmt::ExprStmt { line, expr } => {
+                frame.line = *line;
+                frame.push_event(EvalEventKind::Step);
+                match expr {
+                    Expr::Call(name, args) if name == "assert" && args.len() == 1 => {
+                        if !self.is_true(frame, &args[0])? {
+                            return Err(violation(
+                                frame,
+                                format!("line {line}: the assertion does not hold"),
+                            ));
+                        }
+                    }
+                    other => {
+                        self.eval(frame, other)?;
+                    }
                 }
             }
-            _ => {}
+            Stmt::Return { line, value } => {
+                frame.line = *line;
+                let Some(value) = value else {
+                    return Err(frame.error("`return` without a value"));
+                };
+                let value = self.eval(frame, value)?;
+                check_assigned(frame, &value)?;
+                return Ok(Flow::Return(value));
+            }
+        }
+        Ok(Flow::Next)
+    }
+
+    /// Execute a statement whose events are not shown.
+    fn exec_silently(&mut self, frame: &mut Frame, stmt: &Stmt) -> Result<(), Stop> {
+        let shown = frame.events.len();
+        let result = self.exec(frame, stmt);
+        frame.events.truncate(shown);
+        result.map(|_| ())
+    }
+
+    fn exec_assign(
+        &mut self,
+        frame: &mut Frame,
+        op: &AssignOp,
+        lhs: &Expr,
+        rhs: &Expr,
+    ) -> Result<(), Stop> {
+        if let (AssignOp::VarAssign, Expr::Call(name, args)) = (op, strip_parens(rhs)) {
+            if self.ctx.templates.contains_key(name) {
+                let place = self.place(frame, lhs)?;
+                return self.assign_component(frame, place, name, args);
+            }
+        }
+        let value = self.eval(frame, rhs)?;
+        let mut targets = Vec::new();
+        match (lhs, value) {
+            (Expr::Tuple(items), Value::Tuple(values)) if items.len() == values.len() => {
+                targets.extend(items.iter().zip(values));
+            }
+            (Expr::Tuple(_), _) | (_, Value::Tuple(_)) => {
+                return Err(frame.error("the two sides of the assignment have different sizes"));
+            }
+            (lhs, value) => targets.push((lhs, value)),
+        }
+        let from_boolean = self.reads_boolean_output(frame, rhs);
+        for (target, value) in targets {
+            if matches!(target, Expr::Ident(name) if name == "_") {
+                continue;
+            }
+            let place = self.place(frame, target)?;
+            self.store(frame, op, &place, value, from_boolean)?;
+        }
+        if matches!(strip_parens(rhs), Expr::Anonymous { .. }) {
+            // Marks where the anonymous component ran. Its own steps are not
+            // shown; the `anonymous_components` event names it.
+            frame.push_event(EvalEventKind::Step);
+        }
+        Ok(())
+    }
+
+    /// Assign `value` to a variable or signal and show it; run the component
+    /// that got its last input by it.
+    fn store(
+        &mut self,
+        frame: &mut Frame,
+        op: &AssignOp,
+        place: &Place,
+        value: Value,
+        from_boolean: bool,
+    ) -> Result<(), Stop> {
+        let is_signal = *op != AssignOp::VarAssign;
+        check_assigned(frame, &value)?;
+        let fail = |frame: &Frame, e: String| frame.error(format!("`{}`: {e}", place.text()));
+
+        let Some((id, rest)) = self.component_in_place(frame, place)? else {
+            let Some(root) = frame.get_mut(&place.root) else {
+                return Err(frame.error(format!("`{}` is not declared", place.root)));
+            };
+            let written =
+                part_mut(root, &place.path).and_then(|t| write_value(t, value.clone(), is_signal));
+            written.map_err(|e| fail(frame, e))?;
+            if is_signal {
+                let owner = frame
+                    .component
+                    .and_then(|id| self.components[id].path.clone());
+                self.note_assigned(owner.as_deref(), &place.text(), &value, frame.line);
+            }
+            let is_bool = is_signal
+                && (from_boolean || (place.path.is_empty() && self.is_boolean(frame, &place.root)));
+            self.emit_value(frame, &place.text(), &value, is_bool);
+            return Ok(());
+        };
+
+        let Some((Access::Member(signal), inner)) = rest.split_first() else {
+            return Err(fail(frame, "a component cannot take a value".to_string()));
+        };
+        if self.components[id].started {
+            return Err(fail(frame, "the component has already run".to_string()));
+        }
+        let Some(target) = self.components[id].signals.get_mut(signal) else {
+            return Err(fail(
+                frame,
+                "the component has no such input signal".to_string(),
+            ));
+        };
+        part_mut(target, inner)
+            .and_then(|t| write_value(t, value.clone(), true))
+            .map_err(|e| fail(frame, e))?;
+        let mut name = signal.clone();
+        write_path(&mut name, inner);
+        let owner = self.components[id].path.clone();
+        self.note_assigned(owner.as_deref(), &name, &value, frame.line);
+
+        let template = &self.components[id].template;
+        let is_bool = from_boolean
+            || (inner.is_empty()
+                && self
+                    .booleans
+                    .get(template.as_str())
+                    .is_some_and(|b| b.contains(signal)));
+        self.emit_value(frame, &place.text(), &value, is_bool);
+
+        let component = &mut self.components[id];
+        component.missing_inputs -= leaf_count(&value);
+        if component.missing_inputs == 0 {
+            self.run_component(id)?;
+        }
+        Ok(())
+    }
+
+    /// `place = Template(args);`
+    fn assign_component(
+        &mut self,
+        frame: &mut Frame,
+        place: Place,
+        template: &str,
+        args: &[Expr],
+    ) -> Result<(), Stop> {
+        let ctx = self.ctx;
+        let Some(definition) = ctx.templates.get(template) else {
+            return Err(frame.error(format!("unknown template `{template}`")));
+        };
+        let args = args
+            .iter()
+            .map(|e| self.eval(frame, e))
+            .collect::<Result<Vec<_>, _>>()?;
+        let name = place.text();
+        let path = frame
+            .component
+            .and_then(|id| self.components[id].path.as_ref())
+            .map(|parent| format!("{parent}.{name}"));
+        let id = self.instantiate(frame, definition, args, name, path)?;
+        let slot = frame
+            .get_mut(&place.root)
+            .ok_or_else(|| "it is not declared".to_string())
+            .and_then(|root| part_mut(root, &place.path))
+            .and_then(|slot| match slot {
+                Value::EmptyComponent => Ok(slot),
+                _ => Err("it is not a component without a template".to_string()),
+            });
+        match slot {
+            Ok(slot) => *slot = Value::Component(id),
+            Err(e) => return Err(frame.error(format!("`{}`: {e}", place.text()))),
+        }
+        frame.push_event(EvalEventKind::ComponentEnter { component: id });
+        if self.components[id].missing_inputs == 0 {
+            self.run_component(id)?;
+        }
+        Ok(())
+    }
+
+    fn emit_value(&self, frame: &mut Frame, name: &str, value: &Value, is_bool: bool) {
+        for (name, value) in value_leaves(name, value) {
+            let is_bool = is_bool && value <= BigUint::from(1u8);
+            frame.push_event(EvalEventKind::Variable {
+                name,
+                value,
+                is_bool,
+            });
         }
     }
-}
 
-fn eval_block(
-    stmts: &[Stmt],
-    env: &mut HashMap<String, Value>,
-    events: &mut Vec<EvalEvent>,
-    ctx: &EvalContext,
-    bool_signals: &std::collections::HashSet<String>,
-) {
-    for s in stmts {
-        eval_stmt(s, env, events, ctx, bool_signals);
+    /// Whether the running template constrains its signal `name` to {0,1}.
+    fn is_boolean(&self, frame: &Frame, name: &str) -> bool {
+        self.booleans
+            .get(frame.name.as_str())
+            .is_some_and(|b| b.contains(name))
+    }
+
+    /// Whether `e` only reads a component's signal that is constrained to
+    /// {0,1}, as in `out <== isz.out;`.
+    fn reads_boolean_output(&mut self, frame: &mut Frame, e: &Expr) -> bool {
+        let Expr::Member(component, signal) = strip_parens(e) else {
+            return false;
+        };
+        let Ok(place) = self.place(frame, component) else {
+            return false;
+        };
+        let Ok(Value::Component(id)) = self.lookup(frame, &place) else {
+            return false;
+        };
+        self.booleans
+            .get(self.components[*id].template.as_str())
+            .is_some_and(|b| b.contains(signal))
+    }
+
+    // ---- Places ----
+
+    fn place(&mut self, frame: &mut Frame, e: &Expr) -> Result<Place, Stop> {
+        match e {
+            Expr::Ident(name) => Ok(Place {
+                root: name.clone(),
+                path: Vec::new(),
+            }),
+            Expr::Member(base, name) => {
+                let mut place = self.place(frame, base)?;
+                place.path.push(Access::Member(name.clone()));
+                Ok(place)
+            }
+            Expr::Index(base, index) => {
+                let mut place = self.place(frame, base)?;
+                let index = self.index(frame, index)?;
+                place.path.push(Access::Index(index));
+                Ok(place)
+            }
+            Expr::Paren(inner) => self.place(frame, inner),
+            _ => Err(frame.error("this expression names no variable or signal")),
+        }
+    }
+
+    /// If `place` goes through a component: that component, and the path
+    /// inside it.
+    fn component_in_place(
+        &self,
+        frame: &Frame,
+        place: &Place,
+    ) -> Result<Option<(usize, Vec<Access>)>, Stop> {
+        for end in 0..=place.path.len() {
+            let prefix = Place {
+                root: place.root.clone(),
+                path: place.path[..end].to_vec(),
+            };
+            if let Value::Component(id) = self.lookup(frame, &prefix)? {
+                return Ok(Some((*id, place.path[end..].to_vec())));
+            }
+        }
+        Ok(None)
+    }
+
+    fn lookup<'v>(&'v self, frame: &'v Frame, place: &Place) -> Result<&'v Value, Stop> {
+        let fail = |e: String| frame.error(format!("`{}`: {e}", place.text()));
+        let mut value = frame
+            .get(&place.root)
+            .ok_or_else(|| frame.error(format!("`{}` is not declared", place.root)))?;
+        for access in &place.path {
+            value = match (value, access) {
+                (Value::Array(items), Access::Index(i)) => items.get(*i).ok_or_else(|| {
+                    fail(format!("index {i} is outside an array of {}", items.len()))
+                })?,
+                (Value::Component(id), Access::Member(name)) => self.components[*id]
+                    .signals
+                    .get(name)
+                    .ok_or_else(|| fail(format!("signal `{name}` has no value yet")))?,
+                (Value::Bus { fields, .. }, Access::Member(name)) => fields
+                    .iter()
+                    .find(|(field, _)| field == name)
+                    .map(|(_, v)| v)
+                    .ok_or_else(|| fail(format!("no field `{name}`")))?,
+                _ => return Err(fail("it has another shape".to_string())),
+            };
+        }
+        Ok(value)
+    }
+
+    // ---- Expressions ----
+
+    /// An array with these dimensions and `leaf` in every place.
+    fn shape(&mut self, frame: &mut Frame, dims: &[Expr], leaf: Value) -> Result<Value, Stop> {
+        let mut value = leaf;
+        let mut scalars = 1usize;
+        for dim in dims.iter().rev() {
+            let len = self.index(frame, dim)?;
+            scalars = scalars.saturating_mul(len);
+            if scalars > MAX_ARRAY_SCALARS {
+                return Err(frame.error("the array is too large"));
+            }
+            value = Value::Array(vec![value; len]);
+        }
+        Ok(value)
+    }
+
+    fn index(&mut self, frame: &mut Frame, e: &Expr) -> Result<usize, Stop> {
+        let value = self.int(frame, e)?;
+        usize::try_from(&value)
+            .map_err(|_| frame.error(format!("{value} is no array index or array size")))
+    }
+
+    fn is_true(&mut self, frame: &mut Frame, e: &Expr) -> Result<bool, Stop> {
+        Ok(Field::is_true(&self.int(frame, e)?))
+    }
+
+    fn int(&mut self, frame: &mut Frame, e: &Expr) -> Result<BigUint, Stop> {
+        match self.eval(frame, e)? {
+            Value::Int(n) => Ok(n),
+            value => {
+                check_assigned(frame, &value)?;
+                Err(frame.error("a number is needed here"))
+            }
+        }
+    }
+
+    fn eval(&mut self, frame: &mut Frame, e: &Expr) -> Result<Value, Stop> {
+        let field = self.ctx.field;
+        let value = match e {
+            Expr::Int(n) => Value::Int(field.reduce(n.clone())),
+            Expr::Ident(_) | Expr::Member(..) | Expr::Index(..) => {
+                let place = self.place(frame, e)?;
+                self.lookup(frame, &place)?.clone()
+            }
+            Expr::Paren(inner) => self.eval(frame, inner)?,
+            Expr::Array(items) => Value::Array(self.eval_all(frame, items)?),
+            Expr::Tuple(items) => Value::Tuple(self.eval_all(frame, items)?),
+            Expr::Ternary(cond, yes, no) => {
+                let branch = if self.is_true(frame, cond)? { yes } else { no };
+                self.eval(frame, branch)?
+            }
+            Expr::Unary(op, inner) => {
+                let v = self.int(frame, inner)?;
+                Value::Int(match op {
+                    UnaryOp::Neg => field.neg(&v),
+                    UnaryOp::Not => field.not(&v),
+                })
+            }
+            Expr::Binary(op, l, r) => {
+                let a = self.int(frame, l)?;
+                let b = self.int(frame, r)?;
+                Value::Int(self.binary(frame, *op, &a, &b)?)
+            }
+            Expr::Call(name, args) => {
+                let args = self.eval_all(frame, args)?;
+                self.call(frame, name, args)?
+            }
+            Expr::Anonymous {
+                template,
+                args,
+                inputs,
+            } => self.run_anonymous(frame, template, args, inputs)?,
+        };
+        Ok(value)
+    }
+
+    fn eval_all(&mut self, frame: &mut Frame, items: &[Expr]) -> Result<Vec<Value>, Stop> {
+        items.iter().map(|e| self.eval(frame, e)).collect()
+    }
+
+    fn binary(&self, frame: &Frame, op: BinOp, a: &BigUint, b: &BigUint) -> Result<BigUint, Stop> {
+        let field = self.ctx.field;
+        let by_zero = || frame.error("division by zero");
+        let ordering = || field.compare(a, b);
+        Ok(match op {
+            BinOp::Add => field.add(a, b),
+            BinOp::Sub => field.sub(a, b),
+            BinOp::Mul => field.mul(a, b),
+            BinOp::Div => field.div(a, b),
+            BinOp::IntDiv => field.int_div(a, b).ok_or_else(by_zero)?,
+            BinOp::Mod => field.modulo(a, b).ok_or_else(by_zero)?,
+            BinOp::Pow => field.pow(a, b),
+            BinOp::Lt => Field::truth(ordering().is_lt()),
+            BinOp::Le => Field::truth(ordering().is_le()),
+            BinOp::Gt => Field::truth(ordering().is_gt()),
+            BinOp::Ge => Field::truth(ordering().is_ge()),
+            BinOp::Eq => Field::truth(a == b),
+            BinOp::Ne => Field::truth(a != b),
+            BinOp::And => Field::truth(Field::is_true(a) && Field::is_true(b)),
+            BinOp::Or => Field::truth(Field::is_true(a) || Field::is_true(b)),
+            BinOp::BitAnd => field.bit_and(a, b),
+            BinOp::BitOr => field.bit_or(a, b),
+            BinOp::BitXor => field.bit_xor(a, b),
+            BinOp::Shl => field.shl(a, b),
+            BinOp::Shr => field.shr(a, b),
+        })
+    }
+
+    /// Call a `function`. Functions see only their parameters and record no
+    /// events.
+    fn call(&mut self, caller: &Frame, name: &str, args: Vec<Value>) -> Result<Value, Stop> {
+        let ctx = self.ctx;
+        let Some(function) = ctx.functions.get(name) else {
+            return Err(caller.error(format!("unknown function `{name}`")));
+        };
+        if let Some(error) = &function.parse_error {
+            return Err(Stop::Error(error.clone()));
+        }
+        if args.len() != function.params.len() {
+            return Err(caller.error(format!(
+                "function `{name}` takes {} arguments, got {}",
+                function.params.len(),
+                args.len()
+            )));
+        }
+        if self.call_depth >= MAX_CALL_DEPTH {
+            return Err(caller.error(format!("more than {MAX_CALL_DEPTH} nested calls")));
+        }
+        let mut frame = Frame::new(name, &function.file);
+        frame.line = function.line;
+        for (param, value) in function.params.iter().zip(args) {
+            check_assigned(caller, &value)?;
+            frame.declare(param, value);
+        }
+        self.call_depth += 1;
+        let flow = self.exec_all(&mut frame, &function.body);
+        self.call_depth -= 1;
+        match flow? {
+            Flow::Return(value) => Ok(value),
+            Flow::Next => Err(frame.error(format!("function `{name}` ends without `return`"))),
+        }
+    }
+
+    /// `Template(args)(inputs)`: create the component, give it its inputs, and
+    /// return its outputs.
+    fn run_anonymous(
+        &mut self,
+        frame: &mut Frame,
+        template: &str,
+        args: &[Expr],
+        inputs: &[(Option<String>, Expr)],
+    ) -> Result<Value, Stop> {
+        let ctx = self.ctx;
+        let Some(definition) = ctx.templates.get(template) else {
+            return Err(frame.error(format!("unknown template `{template}`")));
+        };
+        let args = self.eval_all(frame, args)?;
+        let id = self.instantiate(frame, definition, args, template.to_string(), None)?;
+        let names = self.components[id].inputs.clone();
+        if names.len() != inputs.len() {
+            return Err(frame.error(format!(
+                "`{template}` has {} inputs, got {}",
+                names.len(),
+                inputs.len()
+            )));
+        }
+        for (position, (name, e)) in inputs.iter().enumerate() {
+            let name = name.as_ref().unwrap_or(&names[position]);
+            let value = self.eval(frame, e)?;
+            check_assigned(frame, &value)?;
+            let Some(target) = self.components[id].signals.get_mut(name) else {
+                return Err(frame.error(format!("`{template}` has no input `{name}`")));
+            };
+            write_value(target, value, true)
+                .map_err(|e| frame.error(format!("input `{name}` of `{template}`: {e}")))?;
+        }
+        self.components[id].missing_inputs = 0;
+        if let Err(stop) = self.run_component(id) {
+            // Its own steps are not shown, so the event goes to this frame.
+            if let Stop::Violation(v) = &stop {
+                let text = v.text.clone();
+                frame.push_event(EvalEventKind::Step);
+                frame.push_event(EvalEventKind::ConstraintViolation { text });
+            }
+            return Err(stop);
+        }
+        let component = &self.components[id];
+        let mut outputs: Vec<Value> = component
+            .outputs
+            .iter()
+            .map(|name| component.signals[name].clone())
+            .collect();
+        Ok(if outputs.len() == 1 {
+            outputs.remove(0)
+        } else {
+            Value::Tuple(outputs)
+        })
     }
 }
 
-fn eval_stmt(
-    stmt: &Stmt,
-    env: &mut HashMap<String, Value>,
-    events: &mut Vec<EvalEvent>,
-    ctx: &EvalContext,
-    bool_signals: &std::collections::HashSet<String>,
-) {
+/// Record a constraint or assertion that does not hold, and stop.
+fn violation(frame: &mut Frame, text: String) -> Stop {
+    frame.push_event(EvalEventKind::ConstraintViolation { text: text.clone() });
+    Stop::Violation(Violation {
+        template: frame.name.clone(),
+        line: frame.line,
+        text,
+    })
+}
+
+/// Whether a statement only computes `var`s.
+fn only_variables(stmt: &Stmt) -> bool {
     match stmt {
-        Stmt::VarDecl {
-            line,
-            name,
-            init,
-            dims,
-        } => {
-            let bound = bind_var(name, init.as_ref(), dims, env);
-            env.insert(name.clone(), bound.clone());
-            emit_bound_value(events, *line, name, &bound);
-        }
-        Stmt::InputBusDecl {
-            line,
-            name,
-            bus_type,
-        } => {
-            // Bus-typed input declaration (Circom 2.2+):
-            //   `input BusName() var;`
-            // The value was pre-seeded into `env` by `evaluate_template`
-            // before the body walk started (so wire RHS evaluations in
-            // the prepass could read fields like `p.x`).  Re-seed
-            // defensively here in case the eval_stmt path was reached
-            // through a code path that bypassed the pre-seed (e.g. an
-            // included template body) — the recorder treats the
-            // duplicate insert as idempotent.
-            if !env.contains_key(name) {
-                let mut signals: HashMap<String, i64> = HashMap::new();
-                if let Some(bus) = ctx.buses.get(bus_type) {
-                    for field in &bus.fields {
-                        signals.insert(field.clone(), 0);
-                    }
-                }
-                env.insert(
-                    name.clone(),
-                    Value::Component {
-                        template: bus_type.clone(),
-                        signals,
-                    },
-                );
-            }
-            // Step-only event at the input-decl line: the user-visible
-            // bus value surfaces as the call_entry arg (a
-            // `ValueRecord::Struct`), not as a step Variable record —
-            // mirroring how scalar input signal decls surface their
-            // value at the declaration line via a separate path.
-            events.push(EvalEvent {
-                line: *line,
-                kind: EvalEventKind::Step,
-            });
-        }
-        Stmt::SignalDecl {
-            line,
-            name,
-            kind,
-            dims,
-        } => {
-            // Step at the declaration line.  Initialise to UnsetSignal
-            // so reads before assignment yield 0.  Inputs already in
-            // the env (from ctx.input_signals) are kept.
-            if dims.is_empty() {
-                if !env.contains_key(name) {
-                    env.insert(name.clone(), Value::UnsetSignal);
-                }
-                let val = env.get(name).and_then(Value::as_int).unwrap_or(0);
-                // Inputs surface their value at the decl line; outputs/
-                // intermediates surface 0 here and update later when
-                // assigned.
-                let display_val = if matches!(kind, SignalKind::Input) {
-                    val
-                } else {
-                    // Emit only a Step (no var) for non-input decls so
-                    // the variable event lands on the assignment line.
-                    events.push(EvalEvent {
-                        line: *line,
-                        kind: EvalEventKind::Step,
-                    });
-                    return;
-                };
-                events.push(EvalEvent {
-                    line: *line,
-                    kind: EvalEventKind::Variable {
-                        name: name.clone(),
-                        value: display_val,
-                        is_bool: bool_signals.contains(name),
-                    },
-                });
-            } else {
-                // Array signal: pre-allocate the slot.  Walk only the
-                // first dimension; multi-dim is not exercised by the
-                // shipped fixtures. Keep values already wired in as
-                // `name[i]` inputs.
-                if !matches!(env.get(name), Some(Value::Array(_))) {
-                    let n = dims
-                        .first()
-                        .and_then(|e| eval_expr(e, env).and_then(|v| v.as_int()))
-                        .unwrap_or(0) as usize;
-                    env.insert(name.clone(), Value::Array(vec![Value::Int(0); n]));
-                }
-                events.push(EvalEvent {
-                    line: *line,
-                    kind: EvalEventKind::Step,
-                });
-            }
-        }
-        Stmt::Assign { line, op, lhs, rhs } => {
-            let rhs_val = eval_expr(rhs, env).unwrap_or(Value::Int(0));
-            // Resolve indices against the current env *before* applying
-            // the assignment so `out[i] <-- ...` renders as `out[3]`
-            // when `i = 3` rather than the placeholder `out[?]`.  This
-            // is the only path that surfaces array element names to the
-            // recorder's variable-event sink.
-            let lhs_name = expr_to_name_with_env(lhs, Some(env));
-            if let (Expr::Ident(name), Value::Array(items)) = (lhs, &rhs_val) {
-                env.insert(name.clone(), Value::Array(items.clone()));
-                emit_bound_value(events, *line, name, &rhs_val);
-                return;
-            }
-            let value = rhs_val.as_int().unwrap_or(0);
-            // Apply the assignment to the env regardless of the operator.
-            apply_lvalue(lhs, value, env);
+        Stmt::VarDecl { .. } => true,
+        Stmt::Assign { op, .. } => *op == AssignOp::VarAssign,
+        Stmt::If {
+            then_block,
+            else_block,
+            ..
+        } => then_block.iter().chain(else_block).all(only_variables),
+        Stmt::While { body, .. } | Stmt::For { body, .. } => body.iter().all(only_variables),
+        _ => false,
+    }
+}
 
-            match op {
-                AssignOp::VarAssign => {
-                    events.push(EvalEvent {
-                        line: *line,
-                        kind: EvalEventKind::Variable {
-                            name: lhs_name,
-                            value,
-                            is_bool: false,
-                        },
-                    });
-                }
-                AssignOp::SignalAssign | AssignOp::SignalAssignConstrain => {
-                    // Wire? — `comp.signal <== expr` is also a wire
-                    // into the sub-component's input env so we record
-                    // a Wire event alongside the user-visible
-                    // Variable event.  Two shapes are recognised:
-                    //   * `comp.signal <== expr` — scalar component.
-                    //   * `arr[i].signal <== expr` — element of a
-                    //     component array; route to the synthetic
-                    //     `arr[<idx>]` slot populated by the wire
-                    //     pre-pass.
-                    if let Expr::Member(comp_box, signal) = lhs {
-                        if let Expr::Ident(comp_name) = comp_box.as_ref() {
-                            events.push(EvalEvent {
-                                line: *line,
-                                kind: EvalEventKind::Wire {
-                                    comp_name: comp_name.clone(),
-                                    signal_name: signal.clone(),
-                                    value,
-                                },
-                            });
-                        } else if let Expr::Index(arr_box, idx_expr) = comp_box.as_ref() {
-                            if let Expr::Ident(arr_name) = arr_box.as_ref() {
-                                let idx = eval_expr(idx_expr, env)
-                                    .and_then(|v| v.as_int())
-                                    .unwrap_or(0);
-                                let synthetic = format!("{arr_name}[{idx}]");
-                                events.push(EvalEvent {
-                                    line: *line,
-                                    kind: EvalEventKind::Wire {
-                                        comp_name: synthetic,
-                                        signal_name: signal.clone(),
-                                        value,
-                                    },
-                                });
-                            }
-                        }
-                    }
-                    if let Expr::Index(member_box, idx_expr) = lhs {
-                        if let Expr::Member(comp_box, signal) = member_box.as_ref() {
-                            if let Expr::Ident(comp_name) = comp_box.as_ref() {
-                                let idx = eval_expr(idx_expr, env)
-                                    .and_then(|v| v.as_int())
-                                    .unwrap_or(0);
-                                events.push(EvalEvent {
-                                    line: *line,
-                                    kind: EvalEventKind::Wire {
-                                        comp_name: comp_name.clone(),
-                                        signal_name: format!("{signal}[{idx}]"),
-                                        value,
-                                    },
-                                });
-                            }
-                        }
-                    }
-                    // Detect Boolean-constrained signals.  Three
-                    // shapes are recognised:
-                    //   * `out` declared in a template whose body
-                    //     contains `out * (out - 1) === 0` — picked
-                    //     up by `bool_signals.contains(&lhs_name)`.
-                    //   * `comp.out` parent-frame views — last
-                    //     segment matches a bool-constrained signal.
-                    //   * `parent_out <== sub.boolsig;` — the LHS is
-                    //     a fresh signal in the parent template, but
-                    //     the RHS reads back a boolean from a
-                    //     sub-component, so the surfaced value is
-                    //     {0,1}.
-                    let mut is_bool = bool_signals.contains(&lhs_name)
-                        || lhs_name
-                            .rsplit('.')
-                            .next()
-                            .map(|tail| bool_signals.contains(tail))
-                            .unwrap_or(false);
-                    if !is_bool {
-                        if let Some(name) = rhs_bool_signal_name(rhs) {
-                            if bool_signals.contains(&name) {
-                                is_bool = true;
-                            }
-                        }
-                    }
-                    events.push(EvalEvent {
-                        line: *line,
-                        kind: EvalEventKind::Variable {
-                            name: lhs_name,
-                            value,
-                            is_bool,
-                        },
-                    });
-                }
+/// Remove every variable that `stmt` assigns, at any depth.
+fn forget_assigned(stmt: &Stmt, frame: &mut Frame) {
+    match stmt {
+        Stmt::VarDecl { name, .. } => frame.scopes.iter_mut().for_each(|s| {
+            s.remove(name);
+        }),
+        Stmt::Assign { lhs, .. } => {
+            let mut root = lhs;
+            while let Expr::Index(base, _) | Expr::Member(base, _) | Expr::Paren(base) = root {
+                root = base;
             }
-        }
-        Stmt::Constraint { line, lhs, rhs } => {
-            // `===` is only a constraint — record a step at the line.
-            // Additionally, if both sides evaluate to concrete i64s
-            // and they don't match, surface a tagged constraint-
-            // violation event so debugger consumers can flag the
-            // offending line.  Constants-on-both-sides is the common
-            // shape for the structured evaluator (defaults are 0,
-            // and many fixtures hardcode RHS values), and it covers
-            // the range-proof fixture's load-bearing case.
-            events.push(EvalEvent {
-                line: *line,
-                kind: EvalEventKind::Step,
-            });
-            if let (Some(lv), Some(rv)) = (
-                eval_expr(lhs, env).and_then(|v| v.as_int()),
-                eval_expr(rhs, env).and_then(|v| v.as_int()),
-            ) {
-                if lv != rv {
-                    let text = format!("line {line}: lhs={lv} != rhs={rv}");
-                    events.push(EvalEvent {
-                        line: *line,
-                        kind: EvalEventKind::ConstraintViolation {
-                            lhs_value: lv,
-                            rhs_value: rv,
-                            text,
-                        },
-                    });
-                }
+            if let Expr::Ident(name) = root {
+                frame.scopes.iter_mut().for_each(|s| {
+                    s.remove(name);
+                });
             }
         }
         Stmt::If {
-            line,
-            cond,
             then_block,
             else_block,
-        } => {
-            events.push(EvalEvent {
-                line: *line,
-                kind: EvalEventKind::Step,
-            });
-            let c = eval_expr(cond, env).and_then(|v| v.as_int()).unwrap_or(0);
-            if c != 0 {
-                eval_block(then_block, env, events, ctx, bool_signals);
-            } else {
-                eval_block(else_block, env, events, ctx, bool_signals);
-            }
-        }
-        Stmt::While { line, cond, body } => {
-            let mut iterations = 0usize;
-            const MAX_ITERATIONS: usize = 10_000;
-            while iterations < MAX_ITERATIONS {
-                let c = eval_expr(cond, env).and_then(|v| v.as_int()).unwrap_or(0);
-                if c == 0 {
-                    break;
-                }
-                events.push(EvalEvent {
-                    line: *line,
-                    kind: EvalEventKind::Step,
-                });
-                eval_block(body, env, events, ctx, bool_signals);
-                iterations += 1;
-            }
-        }
+            ..
+        } => then_block
+            .iter()
+            .chain(else_block)
+            .for_each(|s| forget_assigned(s, frame)),
+        Stmt::While { body, .. } => body.iter().for_each(|s| forget_assigned(s, frame)),
         Stmt::For {
-            line,
-            init,
-            cond,
-            update,
-            body,
+            init, update, body, ..
         } => {
-            // Emit a per-iteration step (and loop-index variable update) at the
-            // `for` header line so CodeTracer's Flow loop detector recognizes
-            // the back-edge and renders an interactive iteration slider.
-            let mut sink = Vec::new();
-            eval_stmt(init, env, &mut sink, ctx, bool_signals);
-            let loop_var_name = match init.as_ref() {
-                Stmt::VarDecl { name, .. } => Some(name.clone()),
-                _ => None,
-            };
-            let mut iterations = 0usize;
-            const MAX_ITERATIONS: usize = 10_000;
-            while iterations < MAX_ITERATIONS {
-                let c = eval_expr(cond, env).and_then(|v| v.as_int()).unwrap_or(0);
-                if c == 0 {
-                    break;
-                }
-                if let Some(ref var_name) = loop_var_name {
-                    let iv = env.get(var_name).and_then(Value::as_int).unwrap_or(0);
-                    events.push(EvalEvent {
-                        line: *line,
-                        kind: EvalEventKind::Variable {
-                            name: var_name.clone(),
-                            value: iv,
-                            is_bool: false,
-                        },
-                    });
-                } else {
-                    events.push(EvalEvent {
-                        line: *line,
-                        kind: EvalEventKind::Step,
-                    });
-                }
-                eval_block(body, env, events, ctx, bool_signals);
-                let mut update_sink = Vec::new();
-                eval_stmt(update, env, &mut update_sink, ctx, bool_signals);
-                iterations += 1;
-            }
-        }
-        Stmt::ComponentDecl {
-            line,
-            name,
-            template,
-            args,
-        } => {
-            let arg_vals: Vec<i64> = args
-                .iter()
-                .map(|e| eval_expr(e, env).and_then(|v| v.as_int()).unwrap_or(0))
-                .collect();
-            // The pre-pass has already populated this component's
-            // signals map (inputs from wires + outputs from
-            // recursively evaluating the sub-template).  Don't clobber
-            // it — only insert if missing (defensive against malformed
-            // input).
-            if !env.contains_key(name) {
-                env.insert(
-                    name.clone(),
-                    Value::Component {
-                        template: template.clone(),
-                        signals: HashMap::new(),
-                    },
-                );
-            }
-            events.push(EvalEvent {
-                line: *line,
-                kind: EvalEventKind::ComponentEnter {
-                    comp_name: name.clone(),
-                    template: template.clone(),
-                    args: arg_vals,
-                },
-            });
-        }
-        Stmt::ComponentPlaceholder { line, .. } => {
-            events.push(EvalEvent {
-                line: *line,
-                kind: EvalEventKind::Step,
-            });
-        }
-        Stmt::ComponentArrayDecl { line, .. } => {
-            // Array slot is pre-allocated by the wire-collection pre-pass
-            // (the per-element synthetic Component entries are also
-            // populated there).  Surface a step at the decl line.
-            events.push(EvalEvent {
-                line: *line,
-                kind: EvalEventKind::Step,
-            });
-        }
-        Stmt::ComponentArrayAssign {
-            line,
-            name,
-            index,
-            template,
-            args,
-        } => {
-            let idx = eval_expr(index, env).and_then(|v| v.as_int()).unwrap_or(0);
-            let synthetic = format!("{name}[{idx}]");
-            let arg_vals: Vec<i64> = args
-                .iter()
-                .map(|e| eval_expr(e, env).and_then(|v| v.as_int()).unwrap_or(0))
-                .collect();
-            // The wire-collection pre-pass already populated the
-            // synthetic Component entry; don't clobber it.
-            if !env.contains_key(&synthetic) {
-                env.insert(
-                    synthetic.clone(),
-                    Value::Component {
-                        template: template.clone(),
-                        signals: HashMap::new(),
-                    },
-                );
-            }
-            events.push(EvalEvent {
-                line: *line,
-                kind: EvalEventKind::ComponentEnter {
-                    comp_name: synthetic,
-                    template: template.clone(),
-                    args: arg_vals,
-                },
-            });
-        }
-        Stmt::ExprStmt { line, .. } => {
-            events.push(EvalEvent {
-                line: *line,
-                kind: EvalEventKind::Step,
-            });
-        }
-        Stmt::Return { line, .. } => {
-            events.push(EvalEvent {
-                line: *line,
-                kind: EvalEventKind::Step,
-            });
-        }
-    }
-}
-
-fn split_indexed_name(name: &str) -> Option<(String, usize)> {
-    let (base, rest) = name.split_once('[')?;
-    let idx = rest.strip_suffix(']')?.parse().ok()?;
-    Some((base.to_string(), idx))
-}
-
-fn bind_var(
-    _name: &str,
-    init: Option<&Expr>,
-    dims: &[Expr],
-    env: &HashMap<String, Value>,
-) -> Value {
-    if dims.is_empty() {
-        let val = init
-            .and_then(|e| eval_expr(e, env).and_then(|v| v.as_int()))
-            .unwrap_or(0);
-        return Value::Int(val);
-    }
-    let n = dims
-        .first()
-        .and_then(|e| eval_expr(e, env).and_then(|v| v.as_int()))
-        .unwrap_or(0) as usize;
-    let mut arr = vec![Value::Int(0); n];
-    if let Some(expr) = init {
-        if let Some(Value::Array(items)) = eval_expr(expr, env) {
-            for (i, item) in items.into_iter().enumerate() {
-                if i < arr.len() {
-                    arr[i] = item;
-                }
-            }
-        }
-    }
-    Value::Array(arr)
-}
-
-fn apply_assignment(lhs: &Expr, rhs: &Expr, env: &mut HashMap<String, Value>) {
-    if let Some(Value::Array(items)) = eval_expr(rhs, env) {
-        if let Expr::Ident(name) = lhs {
-            env.insert(name.clone(), Value::Array(items));
-            return;
-        }
-    }
-    let value = eval_expr(rhs, env).and_then(|v| v.as_int()).unwrap_or(0);
-    apply_lvalue(lhs, value, env);
-}
-
-fn emit_bound_value(events: &mut Vec<EvalEvent>, line: u32, name: &str, value: &Value) {
-    match value {
-        Value::Array(items) => {
-            for (i, item) in items.iter().enumerate() {
-                events.push(EvalEvent {
-                    line,
-                    kind: EvalEventKind::Variable {
-                        name: format!("{name}[{i}]"),
-                        value: item.as_int().unwrap_or(0),
-                        is_bool: false,
-                    },
-                });
-            }
-        }
-        other => {
-            events.push(EvalEvent {
-                line,
-                kind: EvalEventKind::Variable {
-                    name: name.to_string(),
-                    value: other.as_int().unwrap_or(0),
-                    is_bool: false,
-                },
-            });
-        }
-    }
-}
-
-fn apply_lvalue(lhs: &Expr, value: i64, env: &mut HashMap<String, Value>) {
-    match lhs {
-        Expr::Ident(name) => {
-            env.insert(name.clone(), Value::Int(value));
-        }
-        Expr::Member(box_lhs, signal) => {
-            if let Expr::Ident(comp_name) = box_lhs.as_ref() {
-                let entry = env.entry(comp_name.clone()).or_insert(Value::Component {
-                    template: String::new(),
-                    signals: HashMap::new(),
-                });
-                if let Value::Component { signals, .. } = entry {
-                    signals.insert(signal.clone(), value);
-                }
-            } else if let Expr::Index(arr_box, idx_expr) = box_lhs.as_ref() {
-                // `arr[i].signal = value;` — route to the synthetic
-                // `arr[<idx>]` Component slot populated by the
-                // wire-collection pre-pass.
-                if let Expr::Ident(arr_name) = arr_box.as_ref() {
-                    let idx = eval_expr(idx_expr, env)
-                        .and_then(|v| v.as_int())
-                        .unwrap_or(0);
-                    let synthetic = format!("{arr_name}[{idx}]");
-                    let entry = env.entry(synthetic).or_insert(Value::Component {
-                        template: String::new(),
-                        signals: HashMap::new(),
-                    });
-                    if let Value::Component { signals, .. } = entry {
-                        signals.insert(signal.clone(), value);
-                    }
-                }
-            }
-        }
-        Expr::Index(box_lhs, idx_expr) => {
-            let idx = eval_expr(idx_expr, env)
-                .and_then(|v| v.as_int())
-                .unwrap_or(0) as usize;
-            if let Expr::Ident(name) = box_lhs.as_ref() {
-                let entry = env.entry(name.clone()).or_insert(Value::Array(Vec::new()));
-                if let Value::Array(arr) = entry {
-                    if idx >= arr.len() {
-                        arr.resize(idx + 1, Value::Int(0));
-                    }
-                    arr[idx] = Value::Int(value);
-                }
-            }
+            forget_assigned(init, frame);
+            forget_assigned(update, frame);
+            body.iter().for_each(|s| forget_assigned(s, frame));
         }
         _ => {}
-    }
-}
-
-/// Render an l-value expression as a printable name.  When `env` is
-/// `Some(...)`, indexing expressions like `out[i]` resolve `i` against
-/// the env (so the printed name surfaces as `out[3]` rather than
-/// `out[?]`).  Without an env we still try to render literal indices.
-fn expr_to_name_with_env(e: &Expr, env: Option<&HashMap<String, Value>>) -> String {
-    match e {
-        Expr::Ident(s) => s.clone(),
-        Expr::Member(b, s) => format!("{}.{}", expr_to_name_with_env(b, env), s),
-        Expr::Index(b, i) => {
-            let idx = match i.as_ref() {
-                Expr::Int(n) => n.to_string(),
-                other => env
-                    .and_then(|e| eval_expr(other, e).and_then(|v| v.as_int()))
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "?".to_string()),
-            };
-            format!("{}[{}]", expr_to_name_with_env(b, env), idx)
-        }
-        _ => "?".to_string(),
-    }
-}
-
-fn eval_expr(e: &Expr, env: &HashMap<String, Value>) -> Option<Value> {
-    with_active_fns(|fns| eval_expr_with_fns(e, env, fns))
-}
-
-/// Like `eval_expr`, but with access to a function-table so
-/// `Expr::Call(name, args)` references can resolve to compile-time
-/// `function` definitions.  The caller passes `Some(...)` when
-/// evaluating from inside a template / function body where calls need
-/// to be looked up; `None` is the legacy path used by the pre-pass and
-/// by every evaluation that pre-dates function support.
-fn eval_expr_with_fns(
-    e: &Expr,
-    env: &HashMap<String, Value>,
-    fns: Option<&HashMap<String, Function>>,
-) -> Option<Value> {
-    match e {
-        Expr::Int(n) => Some(Value::Int(*n)),
-        Expr::Ident(name) => env.get(name).cloned(),
-        Expr::Member(b, name) => {
-            // First, special-case `arr[i].signal` reads: the wire
-            // pre-pass populates synthetic env entries of the form
-            // `arr[<idx>]` with the per-element Component value, but
-            // the underlying `arr` Array slot stays empty.  Resolve
-            // the synthetic key directly so the read picks up the
-            // sub-component's outputs.
-            if let Expr::Index(arr_box, idx_expr) = b.as_ref() {
-                if let Expr::Ident(arr_name) = arr_box.as_ref() {
-                    if let Some(idx) =
-                        eval_expr_with_fns(idx_expr, env, fns).and_then(|v| v.as_int())
-                    {
-                        let synthetic = format!("{arr_name}[{idx}]");
-                        if let Some(Value::Component { signals, .. }) = env.get(&synthetic) {
-                            return signals.get(name).copied().map(Value::Int);
-                        }
-                    }
-                }
-            }
-            let base = eval_expr_with_fns(b, env, fns)?;
-            match base {
-                Value::Component { signals, .. } => signals.get(name).copied().map(Value::Int),
-                _ => None,
-            }
-        }
-        Expr::Index(b, idx) => {
-            let i = eval_expr_with_fns(idx, env, fns).and_then(|v| v.as_int())? as usize;
-            if let Expr::Member(comp_box, signal) = b.as_ref() {
-                let base = eval_expr_with_fns(comp_box, env, fns)?;
-                if let Value::Component { signals, .. } = base {
-                    return signals
-                        .get(&format!("{signal}[{i}]"))
-                        .copied()
-                        .map(Value::Int);
-                }
-            }
-            let base = eval_expr_with_fns(b, env, fns)?;
-            if let Value::Array(arr) = base {
-                arr.get(i).cloned()
-            } else {
-                None
-            }
-        }
-        Expr::Array(items) => {
-            let mut values = Vec::with_capacity(items.len());
-            for item in items {
-                values.push(eval_expr_with_fns(item, env, fns).unwrap_or(Value::Int(0)));
-            }
-            Some(Value::Array(values))
-        }
-        Expr::Paren(b) => eval_expr_with_fns(b, env, fns),
-        Expr::Ternary(cond, then_b, else_b) => {
-            let c = eval_expr_with_fns(cond, env, fns).and_then(|v| v.as_int())?;
-            if c != 0 {
-                eval_expr_with_fns(then_b, env, fns)
-            } else {
-                eval_expr_with_fns(else_b, env, fns)
-            }
-        }
-        Expr::Unary(op, b) => {
-            let v = eval_expr_with_fns(b, env, fns).and_then(|v| v.as_int())?;
-            match op {
-                UnaryOp::Neg => Some(Value::Int(-v)),
-                UnaryOp::Not => Some(Value::Int(if v == 0 { 1 } else { 0 })),
-            }
-        }
-        Expr::Binary(op, l, r) => {
-            let lv = eval_expr_with_fns(l, env, fns).and_then(|v| v.as_int())?;
-            let rv = eval_expr_with_fns(r, env, fns).and_then(|v| v.as_int())?;
-            let result = match op {
-                BinOp::Add => lv + rv,
-                BinOp::Sub => lv - rv,
-                BinOp::Mul => lv * rv,
-                BinOp::Div => {
-                    if rv == 0 {
-                        0
-                    } else {
-                        lv / rv
-                    }
-                }
-                BinOp::IntDiv => {
-                    if rv == 0 {
-                        0
-                    } else {
-                        lv / rv
-                    }
-                }
-                BinOp::Mod => {
-                    if rv == 0 {
-                        0
-                    } else {
-                        lv % rv
-                    }
-                }
-                BinOp::Pow => {
-                    if rv < 0 {
-                        0
-                    } else {
-                        lv.wrapping_pow(rv as u32)
-                    }
-                }
-                BinOp::Lt => (lv < rv) as i64,
-                BinOp::Le => (lv <= rv) as i64,
-                BinOp::Gt => (lv > rv) as i64,
-                BinOp::Ge => (lv >= rv) as i64,
-                BinOp::Eq => (lv == rv) as i64,
-                BinOp::Ne => (lv != rv) as i64,
-                BinOp::And => ((lv != 0) && (rv != 0)) as i64,
-                BinOp::Or => ((lv != 0) || (rv != 0)) as i64,
-                BinOp::BitAnd => lv & rv,
-                BinOp::BitOr => lv | rv,
-                BinOp::BitXor => lv ^ rv,
-                BinOp::Shl => lv.wrapping_shl(rv as u32),
-                BinOp::Shr => lv.wrapping_shr(rv as u32),
-            };
-            Some(Value::Int(result))
-        }
-        Expr::Call(name, args) => {
-            // Look up the function in the function table; if missing,
-            // fall back to None (the legacy behaviour) so degenerate
-            // inputs still produce *some* trace.
-            let fns = fns?;
-            let func = fns.get(name)?;
-            if func.parse_error.is_some() {
-                return None;
-            }
-            // Evaluate each argument in the caller's env, then bind the
-            // results to the function's formal parameters in a fresh
-            // env.  Functions don't see signals — only their numeric
-            // parameters and any `var`s declared in their body.
-            let mut fn_env: HashMap<String, Value> = HashMap::new();
-            for (param, arg_expr) in func.params.iter().zip(args.iter()) {
-                let v = eval_expr_with_fns(arg_expr, env, Some(fns))
-                    .and_then(|v| v.as_int())
-                    .unwrap_or(0);
-                fn_env.insert(param.clone(), Value::Int(v));
-            }
-            // Walk the body looking for the `return` statement; the
-            // body is also allowed to mutate `var`s in its own env via
-            // assignments / for loops, so we need to interpret each
-            // statement.
-            execute_function_body(&func.body, &mut fn_env, fns)
-        }
-    }
-}
-
-/// Execute a function body and return the value of the first `return`
-/// statement encountered (or 0 if none).  Functions are pure
-/// compile-time numeric code: they have no signals, no constraints,
-/// and never touch the witness, so we don't emit any recorder events
-/// here — the recorder integration emits per-line steps separately
-/// when it walks the function body for the function-table call frame.
-fn execute_function_body(
-    body: &[Stmt],
-    env: &mut HashMap<String, Value>,
-    fns: &HashMap<String, Function>,
-) -> Option<Value> {
-    for stmt in body {
-        if let Some(v) = execute_function_stmt(stmt, env, fns) {
-            return Some(v);
-        }
-    }
-    Some(Value::Int(0))
-}
-
-fn execute_function_stmt(
-    stmt: &Stmt,
-    env: &mut HashMap<String, Value>,
-    fns: &HashMap<String, Function>,
-) -> Option<Value> {
-    match stmt {
-        Stmt::VarDecl {
-            name, init, dims, ..
-        } => {
-            env.insert(name.clone(), bind_var(name, init.as_ref(), dims, env));
-            None
-        }
-        Stmt::Assign { lhs, rhs, .. } => {
-            apply_assignment(lhs, rhs, env);
-            None
-        }
-        Stmt::While { cond, body, .. } => {
-            let mut iterations = 0usize;
-            const MAX_ITERATIONS: usize = 10_000;
-            while iterations < MAX_ITERATIONS {
-                let c = eval_expr_with_fns(cond, env, Some(fns))
-                    .and_then(|v| v.as_int())
-                    .unwrap_or(0);
-                if c == 0 {
-                    break;
-                }
-                for s in body {
-                    if let Some(ret) = execute_function_stmt(s, env, fns) {
-                        return Some(ret);
-                    }
-                }
-                iterations += 1;
-            }
-            None
-        }
-        Stmt::If {
-            cond,
-            then_block,
-            else_block,
-            ..
-        } => {
-            let c = eval_expr_with_fns(cond, env, Some(fns))
-                .and_then(|v| v.as_int())
-                .unwrap_or(0);
-            if c != 0 {
-                execute_function_body(then_block, env, fns)
-                    .filter(|v| !matches!(v, Value::Int(0)))
-                    .or(None)
-            } else {
-                execute_function_body(else_block, env, fns)
-                    .filter(|v| !matches!(v, Value::Int(0)))
-                    .or(None)
-            }
-        }
-        Stmt::For {
-            init,
-            cond,
-            update,
-            body,
-            ..
-        } => {
-            execute_function_stmt(init, env, fns);
-            let mut iterations = 0usize;
-            const MAX_ITERATIONS: usize = 10_000;
-            while iterations < MAX_ITERATIONS {
-                let c = eval_expr_with_fns(cond, env, Some(fns))
-                    .and_then(|v| v.as_int())
-                    .unwrap_or(0);
-                if c == 0 {
-                    break;
-                }
-                for s in body {
-                    if let Some(ret) = execute_function_stmt(s, env, fns) {
-                        return Some(ret);
-                    }
-                }
-                execute_function_stmt(update, env, fns);
-                iterations += 1;
-            }
-            None
-        }
-        Stmt::Return { value, .. } => {
-            let v = value
-                .as_ref()
-                .and_then(|e| eval_expr_with_fns(e, env, Some(fns)).and_then(|v| v.as_int()))
-                .unwrap_or(0);
-            Some(Value::Int(v))
-        }
-        _ => None,
     }
 }
 
@@ -3442,9 +3080,10 @@ mod tests {
             generic_args: Vec::new(),
             functions: &empty_fns,
             buses: &empty_buses,
+            field: &Field::default(),
         };
         let result = evaluate_template(&templates[0], &ctx);
-        assert_eq!(result.outputs.get("x"), Some(&13));
+        assert_eq!(result.outputs.get("x"), Some(&BigUint::from(13u32)));
     }
 
     #[test]
@@ -3463,9 +3102,10 @@ mod tests {
             generic_args: Vec::new(),
             functions: &empty_fns,
             buses: &empty_buses,
+            field: &Field::default(),
         };
         let result = evaluate_template(&templates[0], &ctx);
-        assert_eq!(result.outputs.get("total"), Some(&20));
+        assert_eq!(result.outputs.get("total"), Some(&BigUint::from(20u32)));
     }
 
     #[test]
@@ -3484,9 +3124,10 @@ mod tests {
             generic_args: Vec::new(),
             functions: &empty_fns,
             buses: &empty_buses,
+            field: &Field::default(),
         };
         let result = evaluate_template(&templates[0], &ctx);
-        assert_eq!(result.outputs.get("b"), Some(&100));
+        assert_eq!(result.outputs.get("b"), Some(&BigUint::from(100u32)));
     }
 
     #[test]
@@ -3526,12 +3167,13 @@ template Main() {
             generic_args: Vec::new(),
             functions: &empty_fns,
             buses: &empty_buses,
+            field: &Field::default(),
         };
         let main_tpl = tmap.get("Main").expect("Main template");
         let result = evaluate_template(main_tpl, &ctx);
         // d.y = 14, mid = 15, a.out = 25 — without source-order pre-pass
         // interleaving, `mid` would be 0 when `a` is pre-evaluated.
-        assert_eq!(result.outputs.get("final_out"), Some(&25));
+        assert_eq!(result.outputs.get("final_out"), Some(&BigUint::from(25u32)));
     }
 
     #[test]
@@ -3550,27 +3192,28 @@ template Main() {
             generic_args: Vec::new(),
             functions: &empty_fns,
             buses: &empty_buses,
+            field: &Field::default(),
         };
         let result = evaluate_template(&templates[0], &ctx);
-        let vars: Vec<(String, i64)> = result
+        let vars: Vec<(String, BigUint)> = result
             .events
             .iter()
             .filter_map(|ev| match &ev.kind {
-                EvalEventKind::Variable { name, value, .. } => Some((name.clone(), *value)),
+                EvalEventKind::Variable { name, value, .. } => Some((name.clone(), value.clone())),
                 _ => None,
             })
             .collect();
         assert_eq!(
             vars,
             vec![
-                ("acc".to_string(), 0),
-                ("i".to_string(), 0),
-                ("acc".to_string(), 0),
-                ("i".to_string(), 1),
-                ("acc".to_string(), 1),
-                ("i".to_string(), 2),
-                ("acc".to_string(), 3),
-                ("total".to_string(), 3),
+                ("acc".to_string(), BigUint::from(0u32)),
+                ("i".to_string(), BigUint::from(0u32)),
+                ("acc".to_string(), BigUint::from(0u32)),
+                ("i".to_string(), BigUint::from(1u32)),
+                ("acc".to_string(), BigUint::from(1u32)),
+                ("i".to_string(), BigUint::from(2u32)),
+                ("acc".to_string(), BigUint::from(3u32)),
+                ("total".to_string(), BigUint::from(3u32)),
             ]
         );
     }
@@ -3591,6 +3234,7 @@ template Main() {
             generic_args: Vec::new(),
             functions: &empty_fns,
             buses: &empty_buses,
+            field: &Field::default(),
         };
         let result = evaluate_template(&templates[0], &ctx);
         let viols: Vec<&str> = result
