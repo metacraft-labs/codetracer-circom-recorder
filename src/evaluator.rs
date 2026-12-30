@@ -2526,11 +2526,13 @@ impl<'a> Interpreter<'a> {
         Ok(Flow::Next)
     }
 
-    /// Execute a statement whose events are not shown.
+    /// Execute a statement whose events are not shown, unless it fails.
     fn exec_silently(&mut self, frame: &mut Frame, stmt: &Stmt) -> Result<(), Stop> {
         let shown = frame.events.len();
         let result = self.exec(frame, stmt);
-        frame.events.truncate(shown);
+        if result.is_ok() {
+            frame.events.truncate(shown);
+        }
         result.map(|_| ())
     }
 
@@ -2899,7 +2901,7 @@ impl<'a> Interpreter<'a> {
 
     /// Call a `function`. Functions see only their parameters and record no
     /// events.
-    fn call(&mut self, caller: &Frame, name: &str, args: Vec<Value>) -> Result<Value, Stop> {
+    fn call(&mut self, caller: &mut Frame, name: &str, args: Vec<Value>) -> Result<Value, Stop> {
         let ctx = self.ctx;
         let Some(function) = ctx.functions.get(name) else {
             return Err(caller.error(format!("unknown function `{name}`")));
@@ -2926,7 +2928,8 @@ impl<'a> Interpreter<'a> {
         self.call_depth += 1;
         let flow = self.exec_all(&mut frame, &function.body);
         self.call_depth -= 1;
-        match flow? {
+        let flow = flow.inspect_err(|stop| show_inner_violation(caller, stop))?;
+        match flow {
             Flow::Return(value) => Ok(value),
             Flow::Next => Err(frame.error(format!("function `{name}` ends without `return`"))),
         }
@@ -2967,12 +2970,7 @@ impl<'a> Interpreter<'a> {
         }
         self.components[id].missing_inputs = 0;
         if let Err(stop) = self.run_component(id) {
-            // Its own steps are not shown, so the event goes to this frame.
-            if let Stop::Violation(v) = &stop {
-                let text = v.text.clone();
-                frame.push_event(EvalEventKind::Step);
-                frame.push_event(EvalEventKind::ConstraintViolation { text });
-            }
+            show_inner_violation(frame, &stop);
             return Err(stop);
         }
         let component = &self.components[id];
@@ -2989,8 +2987,30 @@ impl<'a> Interpreter<'a> {
     }
 }
 
+/// The steps inside functions and anonymous components are not shown. When an
+/// assertion fails there, record it at the statement that ran them.
+fn show_inner_violation(frame: &mut Frame, stop: &Stop) {
+    let Stop::Violation(v) = stop else {
+        return;
+    };
+    let line = frame.line;
+    let has_step = frame.events.last().is_some_and(|e| {
+        let is_step = matches!(e.kind, EvalEventKind::Step);
+        is_step && e.line == line
+    });
+    if !has_step {
+        frame.push_event(EvalEventKind::Step);
+    }
+    let text = v.text.clone();
+    frame.push_event(EvalEventKind::ConstraintViolation { text });
+}
+
 /// Record a constraint or assertion that does not hold, and stop.
 fn violation(frame: &mut Frame, text: String) -> Stop {
+    let text = match frame.component {
+        Some(_) => text,
+        None => format!("function {}, {text}", frame.name),
+    };
     frame.push_event(EvalEventKind::ConstraintViolation { text: text.clone() });
     Stop::Violation(Violation {
         template: frame.name.clone(),

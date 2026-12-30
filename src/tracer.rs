@@ -1596,11 +1596,15 @@ fn stop_mismatch(stop: Option<&Stop>, calculation: &WitnessCalculation) -> Optio
 // Circom source parser helpers
 // ---------------------------------------------------------------------------
 
-/// Circom reports a failed assertion as
-/// `Error in template Name_0 line: N`.
+/// Circom reports a failed assertion as `Error in template Name_0 line: N`, or
+/// `Error in function name_0 line: N`, then the same for each caller.
 fn parse_assert_stop(message: &str) -> Option<(String, u32)> {
-    let marker = "Error in template ";
-    let start = message.find(marker)? + marker.len();
+    let after = |marker: &str| message.find(marker).map(|at| at + marker.len());
+    let template = after("Error in template ");
+    let start = match (after("Error in function "), template) {
+        (Some(function), Some(template)) => function.min(template),
+        (function, template) => function.or(template)?,
+    };
     let rest = &message[start..];
     let line_marker = " line: ";
     let line_at = rest.find(line_marker)?;

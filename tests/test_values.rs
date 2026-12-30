@@ -532,3 +532,40 @@ fn a_recording_says_when_its_values_were_not_checked() {
         );
     }
 }
+
+#[test]
+fn a_failed_assertion_in_a_function_is_recorded() {
+    let text = "pragma circom 2.0.0;\n\
+                function low(x) {\n\
+                assert(x < 3);\n\
+                return x + 1;\n\
+                }\n\
+                function twice(x) {\n\
+                return 2 * low(x);\n\
+                }\n\
+                template M() {\n\
+                signal input a;\n\
+                signal output p;\n\
+                signal output o;\n\
+                p <== a + 1;\n\
+                o <-- CALL;\n\
+                }\n\
+                component main = M();\n";
+    for call in ["low(a)", "twice(a)"] {
+        let text = text.replace("CALL", call);
+        let (output, doc) = record_text(&text, Some(r#"{ "a": 4 }"#));
+        let error = stderr(&output);
+        assert!(!output.status.success(), "{error}");
+        assert!(error.contains("Error in function low_"), "{error}");
+        assert!(!error.contains("another place"), "{error}");
+        assert_eq!(value_texts(&doc, &["main"]), ["main.a=4", "main.p=5"]);
+        let messages = messages(&doc);
+        assert!(
+            messages.contains(&"function low, line 3: the assertion does not hold"),
+            "{messages:?}"
+        );
+        let steps = doc["events"].as_array().unwrap().iter();
+        let last = steps.filter(|e| e["kind"] == "step").next_back().unwrap();
+        assert_eq!(last["line"], 14, "the line of the call");
+    }
+}
