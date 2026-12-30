@@ -86,6 +86,7 @@ import repro_dsl_stdlib/packages/sh
 # checks every `uses:` tool.
 import repro_dsl_stdlib/packages/tar
 import repro_dsl_stdlib/packages/just
+import repro_dsl_stdlib/packages/node
 import "../codetracer-trace-format-nim/build_writer_artifacts"
 
 when not defined(windows):
@@ -206,6 +207,9 @@ package codetracer_circom_recorder:
     "circom"
     when not defined(windows):
       "circom-bus"
+    # The witness tests run the calculator that ``circom`` generates, a
+    # Node.js script, and compare its values with the recording.
+    "node"
     # `choco pack` / `choco push` in .github/workflows/publish-chocolatey.yml.
     # Windows-guarded because Chocolatey is a Windows package manager with no
     # POSIX build, so an unguarded entry would fail to resolve on Linux/macOS.
@@ -411,7 +415,7 @@ package codetracer_circom_recorder:
         appendRegisteredActionToolIdentityRefs(action.id, ["gcc", "pkg-config", "openssl"])
       elif defined(macosx):
         appendRegisteredActionToolIdentityRefs(action.id, ["clang", "pkg-config", "openssl"])
-    appendRegisteredActionToolIdentityRefs(testsRun.action.id, ["circom"])
+    appendRegisteredActionToolIdentityRefs(testsRun.action.id, ["circom", "node"])
     when not defined(windows):
       appendRegisteredActionToolIdentityRefs(testsRun.action.id, ["circom-bus"])
     appendRegisteredActionToolIdentityRefs(cliVerify.id, ["sh", "bash", "dirname", "grep"])
