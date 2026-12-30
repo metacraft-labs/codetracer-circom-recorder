@@ -1761,6 +1761,8 @@ pub struct Component {
     pub signals: HashMap<String, Value>,
     /// Input scalars that have no value yet.
     pub missing_inputs: usize,
+    /// Whether the body has run to its end.
+    pub finished: bool,
     /// Whether the body has been entered.
     pub started: bool,
     pub events: Vec<EvalEvent>,
@@ -2181,6 +2183,7 @@ impl<'a> Interpreter<'a> {
             missing_inputs: shapes.iter().map(|(_, shape)| leaf_count(shape)).sum(),
             signals: shapes.into_iter().collect(),
             started: false,
+            finished: false,
             events: Vec::new(),
         });
         Ok(self.components.len() - 1)
@@ -2284,6 +2287,7 @@ impl<'a> Interpreter<'a> {
                 return Err(frame.error(format!("component `{name}` never got all its inputs")));
             }
         }
+        self.components[id].finished = true;
         Ok(())
     }
 

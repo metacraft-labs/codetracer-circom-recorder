@@ -609,3 +609,46 @@ fn includes_are_read_as_circom_reads_them() {
         &["main", "main.one", "main.two", "main.three"],
     );
 }
+
+/// `check` is declared first and fails last. The recording must hold what ran
+/// in between.
+#[test]
+fn steps_before_a_failing_component_are_recorded() {
+    let text = "pragma circom 2.0.0;\n\
+                template Sq() {\n\
+                signal input x;\n\
+                signal output y;\n\
+                y <== x * x;\n\
+                }\n\
+                template Check() {\n\
+                signal input v;\n\
+                v === 10;\n\
+                }\n\
+                template M() {\n\
+                signal input z;\n\
+                signal output o;\n\
+                component check = Check();\n\
+                component sq = Sq();\n\
+                signal m;\n\
+                m <== z + 1;\n\
+                sq.x <== m;\n\
+                o <== sq.y;\n\
+                check.v <== o;\n\
+                }\n\
+                component main = M();\n";
+    let (output, doc) = record_text(text, Some(r#"{ "z": 3 }"#));
+    let error = stderr(&output);
+    assert!(!output.status.success(), "{error}");
+    let values = value_texts(&doc, &["main", "main.sq", "main.check"]);
+    let expected = [
+        "main.z=3",
+        "main.sq.x=4",
+        "main.sq.y=16",
+        "main.m=4",
+        "main.sq.x=4",
+        "main.o=16",
+        "main.check.v=16",
+    ];
+    assert_eq!(values, expected);
+    assert!(messages(&doc).contains(&"line 9: lhs=16 != rhs=10"));
+}

@@ -586,9 +586,6 @@ pub struct CircomTracer {
     bool_type_id: Option<codetracer_trace_types::TypeId>,
     paths: LineCountedPaths,
     bus_type_ids: HashMap<String, TypeId>,
-    /// Set once a constraint or assertion that does not hold is recorded;
-    /// nothing after it is.
-    stopped: bool,
 }
 
 impl CircomTracer {
@@ -816,7 +813,6 @@ impl CircomTracer {
             bool_type_id: None,
             paths: LineCountedPaths::default(),
             bus_type_ids: HashMap::new(),
-            stopped: false,
         };
 
         // The recording holds a copy of every source file the circuit
@@ -1198,10 +1194,10 @@ impl CircomTracer {
             let _ = TraceWriter::arg(&mut *self.writer, name, value);
         }
         TraceWriter::register_call(&mut *self.writer, template_fns[&component.template], vec![]);
+        // The component in which the circuit stopped, if this one contains it.
+        // Everything else here ran before, so its call comes last.
+        let mut unfinished = None;
         for EvalEvent { line, kind } in &component.events {
-            if self.stopped {
-                break;
-            }
             match kind {
                 EvalEventKind::Step => self.step(file, *line),
                 EvalEventKind::Variable {
@@ -1227,17 +1223,22 @@ impl CircomTracer {
                         "constraint_violation",
                         text,
                     );
-                    self.stopped = true;
                 }
                 EvalEventKind::ComponentEnter { component: child } => {
                     self.step(file, *line);
                     // A component that never got its inputs, because the
                     // circuit stopped before, did not run.
-                    if components[*child].started {
-                        self.emit_component(components, *child, program, template_fns);
+                    let child = *child;
+                    if components[child].finished {
+                        self.emit_component(components, child, program, template_fns);
+                    } else if components[child].started {
+                        unfinished = Some(child);
                     }
                 }
             }
+        }
+        if let Some(child) = unfinished {
+            self.emit_component(components, child, program, template_fns);
         }
         TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
     }
