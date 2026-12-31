@@ -707,11 +707,8 @@ impl CircomTracer {
                 return Err(eyre!(msg));
             }
         };
-        let zero_inputs = inputs.is_none() && !main_inputs.is_empty();
-        if zero_inputs {
-            eprintln!("Warning: {ZERO_INPUTS}");
-        }
-        // The calculators take an array or a bus as one flat list.
+        // The calculators take an array or a bus as one flat list. An
+        // empty one is left out: given only that, the C++ ones never start.
         let witness_inputs: HashMap<String, Vec<String>> = main_inputs
             .iter()
             .map(|(name, value)| {
@@ -719,7 +716,12 @@ impl CircomTracer {
                 let values = leaves.iter().map(|(_, v)| v.to_string()).collect();
                 (name.clone(), values)
             })
+            .filter(|(_, values): &(_, Vec<_>)| !values.is_empty())
             .collect();
+        let zero_inputs = inputs.is_none() && !witness_inputs.is_empty();
+        if zero_inputs {
+            eprintln!("Warning: {ZERO_INPUTS}");
+        }
 
         // -- 4. Run the witness generator -------------------------------------------------
         let calculation = if use_cpp {

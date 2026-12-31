@@ -728,3 +728,22 @@ fn a_value_is_refused_where_circom_computed_only_zeros() {
     );
     assert!(recorded_values(&doc, &[]).is_empty());
 }
+
+/// An input array of length 0 gives no input, so Circom 2.1.5 does not run
+/// this circuit either.
+#[test]
+fn an_empty_input_array_counts_as_no_input() {
+    let text = "pragma circom 2.0.0;\n\
+                template M(n) {\n\
+                signal input a[n];\n\
+                signal output o;\n\
+                o <== 4;\n\
+                }\n\
+                component main = M(0);\n";
+    let (output, doc) = record_text(text, None);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let messages = messages(&doc);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].contains(UNCHECKED), "{messages:?}");
+    assert_eq!(value_texts(&doc, &["main"]), ["main.o=4"]);
+}
