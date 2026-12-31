@@ -52,8 +52,7 @@ fn decode(out_dir: &Path) -> Json {
 /// in the `.sym` file, with `main.`) to value.
 fn circom_witness(source: &Path, input_json: &str) -> BTreeMap<String, BigUint> {
     let dir = tempfile::tempdir().expect("tempdir");
-    let circom = std::env::var("CIRCOM_BIN").unwrap_or_else(|_| "circom".to_string());
-    let output = Command::new(circom)
+    let output = Command::new(default_compiler())
         .arg(source)
         .args(["--wasm", "--sym", "--O0", "-o"])
         .arg(dir.path())
@@ -207,6 +206,8 @@ fn assert_values_match_circom(source: &Path, input_json: &str, extra: &[&str], c
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+const UNCHECKED: &str = "The recorded values are not checked against a witness";
+
 const START: &str = r#"{ "start": 0 }"#;
 
 #[test]
@@ -260,9 +261,18 @@ fn components_in_loops_and_anonymous_components_match_circom() {
     );
 }
 
+fn default_compiler() -> String {
+    std::env::var("CIRCOM_BIN").unwrap_or_else(|_| "circom".to_string())
+}
+
+/// Circom 2.2.3, under the name that test_tracer.rs uses too.
+fn compiler_2_2() -> String {
+    std::env::var("CIRCOM_2_2_BIN").unwrap_or_else(|_| "circom-bus".to_string())
+}
+
 /// Record a circuit with a compiler that compiles `other` in its place.
 #[cfg(unix)]
-fn record_with_other_compiler(text: &str, other: &str) -> (Output, Json) {
+fn record_with_other_compiler(circom: &str, text: &str, other: &str) -> (Output, Json) {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
@@ -272,7 +282,6 @@ fn record_with_other_compiler(text: &str, other: &str) -> (Output, Json) {
     std::fs::create_dir(&other_dir).unwrap();
     std::fs::write(other_dir.join("circuit.circom"), other).unwrap();
 
-    let circom = std::env::var("CIRCOM_BIN").unwrap_or_else(|_| "circom".to_string());
     let script = dir.path().join("circom.sh");
     let command = format!(
         "#!/bin/sh\nshift\nexec {circom} {}/circuit.circom \"$@\"\n",
@@ -305,7 +314,8 @@ fn values_that_differ_from_the_witness_are_refused() {
                 out <== a + 3;\n\
                 }\n\
                 component main = Sum();\n";
-    let (output, doc) = record_with_other_compiler(text, &text.replace("a + 3", "a + 4"));
+    let (output, doc) =
+        record_with_other_compiler(&default_compiler(), text, &text.replace("a + 3", "a + 4"));
     let error = stderr(&output);
     assert!(!output.status.success(), "{error}");
     assert!(
@@ -455,7 +465,7 @@ fn values_before_the_recorder_gives_up_are_checked() {
     let other = UNASSIGNED_OUTPUT
         .replace("x + 3", "x + 4")
         .replace("z + 3", "z + 4");
-    let (output, doc) = record_with_other_compiler(UNASSIGNED_OUTPUT, &other);
+    let (output, doc) = record_with_other_compiler(&default_compiler(), UNASSIGNED_OUTPUT, &other);
     let error = stderr(&output);
     assert!(!output.status.success(), "{error}");
     assert!(
@@ -525,9 +535,8 @@ fn a_recording_says_when_its_values_were_not_checked() {
     for (text, input) in [(no_inputs, None), (division, Some(r#"{ "z": 0 }"#))] {
         let (_, doc) = record_text(text, input);
         let messages = messages(&doc);
-        let notice = "The recorded values are not checked against a witness";
         assert!(
-            messages.iter().any(|m| m.contains(notice)),
+            messages.iter().any(|m| m.contains(UNCHECKED)),
             "{text}{messages:?}"
         );
     }
@@ -668,4 +677,54 @@ fn a_backslash_does_not_continue_a_string() {
     let (output, doc) = record_text(text, Some(r#"{ "z": 3 }"#));
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(value_texts(&doc, &["main"]), ["main.z=3", "main.o=4"]);
+}
+
+/// All values of this circuit are 0, with a calculator that computed them and
+/// with one that never ran.
+const ALL_ZERO: &str = "pragma circom 2.0.0;\n\
+    template M() {\n\
+    signal output o;\n\
+    o <== 0;\n\
+    }\n\
+    component main = M();\n";
+
+#[test]
+fn zeros_that_circom_computed_are_not_called_unchecked() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("circuit.circom");
+    std::fs::write(&source, ALL_ZERO).unwrap();
+    // Circom runs a main component without inputs since 2.1.6.
+    for (compiler, unchecked) in [(default_compiler(), true), (compiler_2_2(), false)] {
+        let out_dir = tempfile::tempdir().unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_codetracer-circom-recorder"))
+            .arg("record")
+            .arg(&source)
+            .arg("--out-dir")
+            .arg(out_dir.path())
+            .env("CIRCOM_BIN", &compiler)
+            .output()
+            .expect("run the recorder");
+        let error = stderr(&output);
+        assert!(output.status.success(), "{error}");
+        assert_eq!(error.contains(UNCHECKED), unchecked, "{compiler}: {error}");
+        let doc = decode(out_dir.path());
+        let messages = messages(&doc);
+        let found = messages.iter().any(|m| m.contains(UNCHECKED));
+        assert_eq!(found, unchecked, "{compiler}: {messages:?}");
+        assert_eq!(value_texts(&doc, &["main"]), ["main.o=0"]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_value_is_refused_where_circom_computed_only_zeros() {
+    let text = ALL_ZERO.replace("o <== 0", "o <== 4");
+    let (output, doc) = record_with_other_compiler(&compiler_2_2(), &text, ALL_ZERO);
+    let error = stderr(&output);
+    assert!(!output.status.success(), "{error}");
+    assert!(
+        error.contains("`main.o` (line 4): the recorder computed 4, Circom 0"),
+        "{error}"
+    );
+    assert!(recorded_values(&doc, &[]).is_empty());
 }

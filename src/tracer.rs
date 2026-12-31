@@ -162,6 +162,9 @@ struct WitnessCalculation {
     witness: Vec<BigUint>,
     logs: Vec<String>,
     error: Option<String>,
+    /// Whether the calculator ran the main component. Those that Circom wrote
+    /// before 2.1.6 do not when it has no inputs, and report every value as 0.
+    ran_main: bool,
 }
 
 fn take_witness_logs(store: Store<WitnessRuntime>) -> (Vec<String>, Option<i32>, String) {
@@ -321,6 +324,9 @@ fn calculate_witness(
     };
 
     let get_version = get_fn("getVersion")?;
+    // Old calculators do not export these two.
+    let get_minor_version = get_fn("getMinorVersion");
+    let get_patch_version = get_fn("getPatchVersion");
     let get_field_num_len32 = get_fn("getFieldNumLen32")?;
     let get_witness_size = get_fn("getWitnessSize")?;
     let init = get_fn("init")?;
@@ -333,10 +339,15 @@ fn calculate_witness(
     let get_raw_prime = get_fn("getRawPrime")?;
 
     // Query field parameters.
-    let _version = call_i32(&get_version, &mut store)?;
+    let mut version = (call_i32(&get_version, &mut store)?, 0, 0);
+    if let (Ok(minor), Ok(patch)) = (get_minor_version, get_patch_version) {
+        version.1 = call_i32(&minor, &mut store)?;
+        version.2 = call_i32(&patch, &mut store)?;
+    }
     let n32 = call_i32(&get_field_num_len32, &mut store)? as usize;
     let witness_size = call_i32(&get_witness_size, &mut store)? as usize;
     let total_input_size = call_i32(&get_input_size, &mut store)? as usize;
+    let ran_main = total_input_size > 0 || version >= (2, 1, 6);
 
     eprintln!(
         "WASM witness calculator: n32={}, witness_size={}, total_inputs={}",
@@ -393,6 +404,7 @@ fn calculate_witness(
             witness,
             logs,
             error: Some(msg.trim_end().to_string()),
+            ran_main: true,
         })
     };
 
@@ -473,6 +485,7 @@ fn calculate_witness(
         witness,
         logs,
         error: None,
+        ran_main,
     })
 }
 
@@ -730,6 +743,8 @@ impl CircomTracer {
                     witness,
                     logs: Vec::new(),
                     error: None,
+                    // The C++ calculators run it with and without inputs.
+                    ran_main: true,
                 })
                 .map_err(|err| eyre!("C++ witness generator failed: {err}"))
         } else {
@@ -739,6 +754,7 @@ impl CircomTracer {
             witness: Vec::new(),
             logs: Vec::new(),
             error: Some(format!("{err}")),
+            ran_main: true,
         });
         eprintln!(
             "Computed witness with {} elements",
@@ -1118,16 +1134,6 @@ impl CircomTracer {
         };
         let mut result = eval_mod::evaluate_template(template, &context);
 
-        // Circom 2.1.5 writes calculators that never run a main component
-        // without inputs. There is nothing to compare with then.
-        let calculated = !main_inputs.is_empty()
-            || calculation.error.is_some()
-            || calculation
-                .witness
-                .iter()
-                .skip(1)
-                .any(|v| *v != BigUint::ZERO);
-
         // What Circom itself reported comes first in every message.
         let with_circoms = |message: &str| match &calculation.error {
             Some(text) if !message.starts_with(text.as_str()) => eyre!("{text}\n{message}"),
@@ -1137,7 +1143,7 @@ impl CircomTracer {
             Some(Stop::Error(message)) => Some(message),
             _ => None,
         };
-        if calculated {
+        if calculation.ran_main {
             // An assertion ends a circuit in the witness calculator and here,
             // or in neither. Without this, the recording could show steps
             // that the calculator never reached.
@@ -1151,7 +1157,7 @@ impl CircomTracer {
                 return Err(with_circoms(&problem));
             }
         }
-        let unchecked = if !calculated {
+        let unchecked = if !calculation.ran_main {
             Some("the main component has no inputs, and Circom's calculator did not run it")
         } else if calculation.witness.is_empty() {
             Some("Circom's calculator left none")
