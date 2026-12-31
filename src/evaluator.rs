@@ -341,15 +341,11 @@ fn tokenize(src: &str) -> Vec<LexedTok> {
             i = (i + 2).min(bytes.len());
             continue;
         }
-        // String literal, used by `log("...")` and similar.
+        // String literal, used by `log("...")` and similar. It has no escapes.
         if b == b'"' {
             i += 1;
             let start = i;
             while i < bytes.len() && bytes[i] != b'"' {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
                 if bytes[i] == b'\n' {
                     line += 1;
                 }

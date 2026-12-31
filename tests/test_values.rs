@@ -652,3 +652,20 @@ fn steps_before_a_failing_component_are_recorded() {
     assert_eq!(values, expected);
     assert!(messages(&doc).contains(&"line 9: lhs=16 != rhs=10"));
 }
+
+/// Circom strings have no escapes, so this one ends after the backslash.
+#[test]
+fn a_backslash_does_not_continue_a_string() {
+    let text = "pragma circom 2.0.0;\n\
+                template M() {\n\
+                signal input z;\n\
+                signal output o;\n\
+                log(\"back\\\");\n\
+                o <== z + 1;\n\
+                log(\"end\");\n\
+                }\n\
+                component main = M();\n";
+    let (output, doc) = record_text(text, Some(r#"{ "z": 3 }"#));
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(value_texts(&doc, &["main"]), ["main.z=3", "main.o=4"]);
+}
