@@ -747,3 +747,23 @@ fn an_empty_input_array_counts_as_no_input() {
     assert!(messages[0].contains(UNCHECKED), "{messages:?}");
     assert_eq!(value_texts(&doc, &["main"]), ["main.o=4"]);
 }
+
+/// Circom removes comments before it reads strings, so this is one `log`.
+#[test]
+fn a_comment_between_two_strings_hides_the_code_in_it() {
+    let text = "pragma circom 2.0.0;\n\
+                template M() {\n\
+                signal input z;\n\
+                signal output o;\n\
+                var v = 1;\n\
+                log(\"/* a\"); v = 2; log(\"b */\");\n\
+                o <== z + v;\n\
+                }\n\
+                component main = M();\n";
+    let (output, doc) = record_text(text, Some(r#"{ "z": 3 }"#));
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        value_texts(&doc, &["main"]),
+        ["main.z=3", "main.v=1", "main.o=4"]
+    );
+}

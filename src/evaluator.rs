@@ -306,6 +306,7 @@ struct LexedTok {
 }
 
 fn tokenize(src: &str) -> Vec<LexedTok> {
+    let src = crate::includes::without_comments(src);
     let bytes = src.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -320,25 +321,6 @@ fn tokenize(src: &str) -> Vec<LexedTok> {
         }
         if b.is_ascii_whitespace() {
             i += 1;
-            continue;
-        }
-        // Line comment
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        // Block comment
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                if bytes[i] == b'\n' {
-                    line += 1;
-                }
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
             continue;
         }
         // String literal, used by `log("...")` and similar. It has no escapes.

@@ -72,21 +72,44 @@ fn resolve_include(name: &str, including_dir: &Path, libs: &[PathBuf]) -> Option
     None
 }
 
-/// Every `include "<path>"` in source order, on any part of a line. Comments
-/// and strings are skipped as Circom does: a string has no escapes.
+/// The source without its comments. Like Circom, this comes before anything
+/// else is read, so a comment can start and end inside strings. Line breaks
+/// stay, so every line keeps its number.
+pub fn without_comments(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(at) = rest.find('/') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let end = if rest.starts_with("//") {
+            rest.find('\n')
+        } else if let Some(body) = rest.strip_prefix("/*") {
+            body.find("*/").map(|end| end + 4)
+        } else {
+            out.push('/');
+            rest = &rest[1..];
+            continue;
+        };
+        let (comment, code) = rest.split_at(end.unwrap_or(rest.len()));
+        out.push(' ');
+        out.extend(comment.chars().filter(|c| *c == '\n'));
+        rest = code;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Every `include "<path>"` in source order, on any part of a line.
 pub fn find_includes(source: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut rest = source;
+    let source = without_comments(source);
+    let mut rest = source.as_str();
     let mut after_include = false;
     while let Some(c) = rest.chars().next() {
         if c.is_whitespace() {
             rest = &rest[c.len_utf8()..];
-        } else if rest.starts_with("//") {
-            rest = rest.find('\n').map_or("", |end| &rest[end..]);
-        } else if rest.starts_with("/*") {
-            let end = rest[2..].find("*/");
-            rest = end.map_or("", |end| &rest[2 + end + 2..]);
         } else if c == '"' {
+            // A string has no escapes.
             let Some(end) = rest[1..].find('"') else {
                 break;
             };
@@ -113,6 +136,12 @@ mod tests {
     fn includes_are_found_anywhere_on_a_line() {
         let source = "include\t\"a\"; include \"b\";include/* x */\n\"c\";include\"d\";";
         assert_eq!(find_includes(source), ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn removed_comments_leave_the_lines() {
+        let source = "a / b // c\n/* d\n\n/* é */e /**/f/***/ \"/*\" g \"*/\"";
+        assert_eq!(without_comments(source), "a / b  \n \n\ne  f  \" \"");
     }
 
     #[test]
