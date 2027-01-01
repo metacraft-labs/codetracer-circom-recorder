@@ -5,7 +5,7 @@
 //! from the witness, and emits CodeTracer trace events.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use codetracer_trace_types::{
@@ -14,7 +14,7 @@ use codetracer_trace_types::{
 use codetracer_trace_writer_nim::trace_writer::TraceWriter;
 use codetracer_trace_writer_nim::NimTraceWriter;
 
-use crate::line_counts::{line_counted_writer, LineCountedPaths};
+use crate::line_counts::{line_counted_writer, source_line_count, LineCountedPaths};
 use eyre::{eyre, Context, Result};
 use num_bigint::BigUint;
 use wasmtime::{Caller, Engine, Func, Linker, Module, Store, Val};
@@ -27,6 +27,7 @@ use crate::evaluator::{
 use crate::field::Field;
 use crate::includes::{self, SourceFile};
 use crate::inputs::parse_inputs;
+use crate::recording_files;
 use crate::signal_hierarchy::SignalPath;
 
 /// Convert a wasmtime error to an eyre error.
@@ -599,6 +600,9 @@ pub struct CircomTracer {
     bool_type_id: Option<codetracer_trace_types::TypeId>,
     paths: LineCountedPaths,
     bus_type_ids: HashMap<String, TypeId>,
+    out_dir: PathBuf,
+    /// The texts for the `files/` folder.
+    carried: Vec<recording_files::Text>,
 }
 
 impl CircomTracer {
@@ -647,14 +651,51 @@ impl CircomTracer {
         // CLI exposed a `--format` flag.  The convention now mandates
         // CTFS exclusively.
         let source_files = includes::load_program(source_path, libs)?;
-        let mut tracer = Self::start_trace(source_path, source_code, out_dir, &source_files)?;
+        let is_linked = is_behind_link(source_path);
+        // Without links, as in the list: Circom looks for the includes beside
+        // the path it is given.
+        // The main file can be a link to a file in any folder. When Circom
+        // accepts it, it is recorded as that file, text included: the user
+        // named it.
+        let source_path = source_files[0].path.as_path();
 
         // -- 1. Compile the Circom source --------------------------------------------------
         let compile_dir = tempfile::tempdir()
             .with_context(|| "failed to create temp dir for circom compilation")?;
-        if let Err(msg) = compile_circuit(source_path, compile_dir.path(), use_cpp, libs) {
-            tracer.finish_with_error("circom_compile_error", &msg)?;
-            return Err(eyre!(msg));
+        let compiled = compile_circuit(source_path, compile_dir.path(), use_cpp, libs);
+        // Which files belong to a circuit that Circom did not compile is not
+        // known: then the recording lists and carries the main file only.
+        let (listed, left_out) = match &compiled {
+            Ok(()) => (&source_files[..], &[][..]),
+            Err(_) => source_files.split_at(1),
+        };
+        // Behind a link, a file that is no circuit can be any file.
+        let without_text = compiled.is_err() && is_linked;
+        let carried = if without_text {
+            Vec::new()
+        } else {
+            recording_files::take(listed)
+        };
+        recording_files::remove_earlier(out_dir, &source_files)?;
+        let mut tracer = Self::start_trace(source_path, source_code, out_dir, listed, carried)?;
+        if let Err(failure) = compiled {
+            let mut recorded = failure.for_recording(&source_files);
+            if without_text {
+                let warning = "The recording does not carry the main file's text: Circom did not \
+                               compile it, and its path has a link.";
+                eprintln!("Warning: {warning}");
+                recorded.push_str(&format!("\n{warning}"));
+            }
+            if !left_out.is_empty() {
+                let mut warning = "The recording has the main file only, and not:".to_string();
+                for file in left_out {
+                    warning.push_str(&format!("\n  {}", recording_files::shown(&file.path)));
+                }
+                eprintln!("Warning: {warning}");
+                recorded.push_str(&format!("\n{warning}"));
+            }
+            tracer.finish_with_error("circom_compile_error", &recorded)?;
+            return Err(eyre!(failure.message));
         }
         eprintln!("Circom compilation succeeded");
 
@@ -814,6 +855,7 @@ impl CircomTracer {
         source_code: &str,
         out_dir: &Path,
         source_files: &[SourceFile],
+        carried: Vec<recording_files::Text>,
     ) -> Result<Self> {
         // CTFS-only.  Pre-2026-05-08 this method accepted a
         // `TraceEventsFileFormat` parameter and switched the events
@@ -831,10 +873,12 @@ impl CircomTracer {
             bool_type_id: None,
             paths: LineCountedPaths::default(),
             bus_type_ids: HashMap::new(),
+            out_dir: out_dir.to_path_buf(),
+            carried,
         };
 
-        // The recording holds a copy of every source file the circuit
-        // includes, not only the entrypoint.
+        // The recording names every source file of the circuit, not only the
+        // entrypoint.
         if source_files.is_empty() {
             tracer
                 .paths
@@ -867,6 +911,7 @@ impl CircomTracer {
     }
 
     fn finish_trace(&mut self) -> Result<()> {
+        recording_files::write(&self.out_dir, &self.carried);
         TraceWriter::finish_writing_trace_events(&mut *self.writer).map_err(|e| eyre!("{e}"))?;
         self.writer
             .write_meta_dat("codetracer-circom-recorder")
@@ -1082,11 +1127,11 @@ impl CircomTracer {
         // least one external file via `include` whose pragma also
         // surfaces — single-file fixtures (the common case) skip the
         // event entirely so the surface stays minimal.
-        let pragma_versions = find_pragma_versions(source_path, source_code);
+        let pragma_versions = &program.pragma_versions;
         if pragma_versions.len() > 1 {
             let body = pragma_versions
                 .iter()
-                .map(|(name, ver)| format!("{name}:{ver}"))
+                .map(|(name, ver)| format!("{}:{ver}", recording_files::shown(Path::new(name))))
                 .collect::<Vec<_>>()
                 .join(";");
             let content = format!("pragma_versions={body}");
@@ -1363,6 +1408,7 @@ impl CircomTracer {
 struct Program {
     /// Text of the entry file.
     source_code: String,
+    pragma_versions: Vec<(String, String)>,
     templates: HashMap<String, ETemplate>,
     /// Template names in definition order.
     template_order: Vec<String>,
@@ -1377,6 +1423,7 @@ impl Program {
     fn parse(files: &[SourceFile]) -> Result<Self> {
         let mut program = Program {
             source_code: files.first().map(|f| f.text.clone()).unwrap_or_default(),
+            pragma_versions: find_pragma_versions(files),
             templates: HashMap::new(),
             template_order: Vec::new(),
             functions: HashMap::new(),
@@ -1471,7 +1518,7 @@ fn compile_circuit(
     out_dir: &Path,
     use_cpp: bool,
     libs: &[std::path::PathBuf],
-) -> Result<(), String> {
+) -> Result<(), CompileFailure> {
     let circom_bin = std::env::var("CIRCOM_BIN").unwrap_or_else(|_| "circom".to_string());
     let run = |srcmap: bool| {
         let mut cmd = Command::new(&circom_bin);
@@ -1487,8 +1534,10 @@ fn compile_circuit(
         if srcmap {
             cmd.arg("--srcmap");
         }
-        cmd.output()
-            .map_err(|err| format!("failed to run circom compiler ('{circom_bin}'): {err}"))
+        cmd.output().map_err(|err| CompileFailure {
+            message: format!("failed to run circom compiler ('{circom_bin}'): {err}"),
+            output: None,
+        })
     };
     let mut output = run(true)?;
     if !output.status.success() {
@@ -1503,9 +1552,74 @@ fn compile_circuit(
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    Err(format!(
-        "circom compilation failed:\nstdout: {stdout}\nstderr: {stderr}"
-    ))
+    Err(CompileFailure {
+        message: format!("circom compilation failed:\nstdout: {stdout}\nstderr: {stderr}"),
+        output: Some(format!("{stdout}\n{stderr}")),
+    })
+}
+
+/// Why there is no compiled circuit.
+struct CompileFailure {
+    /// The whole message, for the terminal.
+    message: String,
+    /// What Circom printed, if it ran.
+    output: Option<String>,
+}
+
+impl CompileFailure {
+    /// The message for the recording. Circom quotes source lines; the
+    /// recording names their places only.
+    fn for_recording(&self, source_files: &[SourceFile]) -> String {
+        let Some(output) = &self.output else {
+            return self.message.clone();
+        };
+        let mut text = "circom compilation failed".to_string();
+        for (path, line) in error_places(output, source_files) {
+            text.push_str(&format!(
+                "\n  {}, line {line}",
+                recording_files::shown(path)
+            ));
+        }
+        text
+    }
+}
+
+/// Whether `path` or a folder on the way to it is a link.
+fn is_behind_link(path: &Path) -> bool {
+    std::path::absolute(path).is_ok_and(|path| path.ancestors().any(Path::is_symlink))
+}
+
+/// The places Circom's errors point to: `┌─ "<path>":<line>:<column>`, with
+/// color codes between. Only files of `source_files` and lines they have.
+fn error_places<'a>(output: &str, source_files: &'a [SourceFile]) -> Vec<(&'a Path, u64)> {
+    let mut places = Vec::new();
+    for line in output.lines() {
+        // In a quoted source line, a bar comes first.
+        let Some((before, place)) = line.split_once("┌─") else {
+            continue;
+        };
+        if before.contains('│') {
+            continue;
+        }
+        for file in source_files {
+            // Circom prints each character of a name as Rust escapes it.
+            let path = file.path.to_string_lossy();
+            let escaped: String = path.chars().flat_map(char::escape_debug).collect();
+            let name = format!("\"{escaped}\":");
+            let Some((_, rest)) = place.split_once(&name) else {
+                continue;
+            };
+            let digits = rest.split(':').next().unwrap_or_default();
+            let Ok(line) = digits.parse::<u64>() else {
+                continue;
+            };
+            let place = (file.path.as_path(), line);
+            if (1..=source_line_count(&file.text)).contains(&line) && !places.contains(&place) {
+                places.push(place);
+            }
+        }
+    }
+    places
 }
 
 /// Compare the evaluator's signal values with the witness, signal by signal.
@@ -2078,9 +2192,9 @@ fn find_parallel_templates(source: &str) -> Vec<String> {
     out
 }
 
-/// Find every `pragma circom <version>;` header in `source` plus in
-/// every file referenced by a top-level `include "<path>";` directive
-/// (resolved relative to `source_path`'s directory).  Returns
+/// Find every `pragma circom <version>;` header in the first file plus in
+/// every other one it references by a top-level `include "<path>";`
+/// directive (resolved relative to its directory).  Returns
 /// `(short-path, version)` pairs in declaration order — entrypoint
 /// first, then each include in source order.  `short-path` is the
 /// file's basename so the surface is stable across machines (the
@@ -2092,25 +2206,31 @@ fn find_parallel_templates(source: &str) -> Vec<String> {
 /// `pragma_versions` special event so debugger consumers can show
 /// which Circom language version was assumed when each source file
 /// was parsed.
-fn find_pragma_versions(source_path: &Path, source: &str) -> Vec<(String, String)> {
+fn find_pragma_versions(files: &[SourceFile]) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    let entry_name = source_path
+    let Some(entry) = files.first() else {
+        return out;
+    };
+    let entry_name = entry
+        .path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
-    if let Some(v) = parse_pragma_circom_version(source) {
+    if let Some(v) = parse_pragma_circom_version(&entry.text) {
         out.push((entry_name, v));
     }
-    let parent = source_path.parent();
-    for inc in includes::find_includes(source) {
+    let parent = entry.path.parent();
+    for inc in includes::find_includes(&entry.text) {
         let Some(dir) = parent else {
             continue;
         };
-        let inc_path = dir.join(&inc);
-        let Ok(inc_src) = std::fs::read_to_string(&inc_path) else {
+        let Ok(inc_path) = std::fs::canonicalize(dir.join(&inc)) else {
             continue;
         };
-        if let Some(v) = parse_pragma_circom_version(&inc_src) {
+        let Some(file) = files.iter().find(|file| file.path == inc_path) else {
+            continue;
+        };
+        if let Some(v) = parse_pragma_circom_version(&file.text) {
             let inc_name = std::path::Path::new(&inc)
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
@@ -2293,6 +2413,26 @@ fn find_main_public_signals(source: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::evaluator::AssignedSignal;
+
+    #[test]
+    fn only_places_in_the_circuits_own_files_are_read_from_circoms_errors() {
+        let files =
+            [("/p/a.circom", "1\n2\n3"), ("/p/b.circom", "1")].map(|(path, text)| SourceFile {
+                path: path.into(),
+                text: text.to_string(),
+            });
+        let output = "error[T1]: text \"/p/b.circom\":1:1\n\
+             \x20 \x1b[34m┌─\x1b[0m \"/p/a.circom\":3:7\n\
+             \x20 \x1b[34m│\x1b[0m\n\
+             3 \x1b[34m│\x1b[0m ┌─ \"/p/b.circom\":1:1\n\
+             \x20 ┌─ \"/p/a.circom\":3:1\n\
+             \x20 ┌─ \"/p/a.circom\":4:1\n\
+             \x20 ┌─ \"/p/b.circom\":0:1\n\
+             \x20 ┌─ \"/p/b.circom\":word:1\n\
+             \x20 ┌─ \"/p/c.circom\":1:1\n";
+        let places = error_places(output, &files);
+        assert_eq!(places, [(Path::new("/p/a.circom"), 3)]);
+    }
 
     #[test]
     fn test_fnv_hash_consistency() {

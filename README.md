@@ -47,10 +47,26 @@ Without `--input` every input signal is 0, and a correct circuit can
 fail its constraints; the recorder then says so.
 
 The recorder always writes traces in the canonical CodeTracer CTFS
-multi-stream format (a single `.ct` container plus
-`trace_metadata.json` / `trace_paths.json` sidecars). There is no
+multi-stream format, a single `.ct` container. There is no
 `--format` flag — see "Converting traces" below for human-readable
 output.
+
+A recording carries the text of the circuit and of every file it
+includes in `<dir>/files/`, as the recorder read it, also when the
+circuit fails a constraint. Each has its absolute path as its name there
+(`files/home/me/main.circom`). So the recording shows the lines it was
+made from after a file was changed, and on another computer. Keep
+`files/` beside the `.ct` file, open the folder that holds both, and use
+one `--out-dir` for each recording. Recordings made on Windows don't
+carry the texts yet.
+
+When Circom does not compile the circuit, the recording lists and
+carries the main file only. It says which lines the errors are in and
+which files are missing, but not what Circom printed; that is on the
+terminal. Of a main file that was given through a link, it has the path and
+not the text then. A file that is larger than 16 MB, or was changed while Circom
+ran, is listed but not carried, and a warning names it. So is, on Unix, a
+file with a `\` in its path, which CodeTracer takes for a separator.
 
 #### Converting traces to JSON / text
 
@@ -79,6 +95,7 @@ The recorder is structured around the following modules in `src/`:
 | `evaluator.rs`        | Circom parser and evaluator                                           |
 | `field.rs`            | Arithmetic modulo the circuit's prime                                 |
 | `inputs.rs`           | Input signal values from a JSON file                                  |
+| `recording_files.rs`  | Source texts that a recording carries in `files/`                     |
 | `source_map.rs`       | Mapping between witness computation steps and Circom source locations |
 | `cpp_witness.rs`      | C++ witness generator integration                                     |
 | `signal_hierarchy.rs` | Hierarchical signal path resolution (e.g. `main.a.b[0]`)              |

@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 use eyre::{eyre, Context, Result};
 
+use crate::recording_files::shown;
+
 /// One Circom source file that belongs to the recording.
 #[derive(Debug, Clone)]
 pub struct SourceFile {
@@ -31,15 +33,16 @@ pub fn load_program(entry: &Path, libs: &[PathBuf]) -> Result<Vec<SourceFile>> {
             continue;
         }
         let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("failed to read source file: {}", path.display()))?;
+            .with_context(|| format!("failed to read source file: {}", shown(&path)))?;
         let includes = find_includes(&text);
         let dir = path.parent().unwrap_or_else(|| Path::new("."));
         // Push in reverse so the first include is processed first.
         for inc in includes.into_iter().rev() {
             let resolved = resolve_include(&inc, dir, libs).ok_or_else(|| {
                 eyre!(
-                    "include \"{inc}\" not found relative to {} or the -l folders",
-                    path.display()
+                    "include \"{}\" not found relative to {} or the -l folders",
+                    shown(Path::new(&inc)),
+                    shown(&path)
                 )
             })?;
             if !seen.contains(&resolved) {
@@ -52,8 +55,7 @@ pub fn load_program(entry: &Path, libs: &[PathBuf]) -> Result<Vec<SourceFile>> {
 }
 
 fn canonicalize_existing(path: &Path) -> Result<PathBuf> {
-    std::fs::canonicalize(path)
-        .with_context(|| format!("source file not found: {}", path.display()))
+    std::fs::canonicalize(path).with_context(|| format!("source file not found: {}", shown(path)))
 }
 
 fn resolve_include(name: &str, including_dir: &Path, libs: &[PathBuf]) -> Option<PathBuf> {

@@ -12,6 +12,7 @@ pub mod includes;
 pub mod inputs;
 pub mod line_counts;
 pub mod recorder;
+pub mod recording_files;
 pub mod signal_hierarchy;
 pub mod source_map;
 pub mod tracer;

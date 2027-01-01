@@ -36,8 +36,12 @@ pub fn record_with_libs(
     libs: &[PathBuf],
     inputs: Option<&str>,
 ) -> Result<()> {
-    let source_code = std::fs::read_to_string(source_path)
-        .with_context(|| format!("failed to read source file: {}", source_path.display()))?;
+    let source_code = std::fs::read_to_string(source_path).with_context(|| {
+        format!(
+            "failed to read source file: {}",
+            crate::recording_files::shown(source_path)
+        )
+    })?;
 
     CircomTracer::trace_program_with_libs(source_path, &source_code, out_dir, use_cpp, libs, inputs)
 }

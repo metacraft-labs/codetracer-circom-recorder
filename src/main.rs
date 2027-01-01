@@ -32,6 +32,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use codetracer_circom_recorder::recording_files::shown;
 use eyre::{Context, Result};
 
 // ---------------------------------------------------------------------------
@@ -196,9 +197,9 @@ fn record(args: RecordArgs) -> Result<()> {
     let source_path = args
         .program
         .canonicalize()
-        .with_context(|| format!("source file not found: {}", args.program.display()))?;
+        .with_context(|| format!("source file not found: {}", shown(&args.program)))?;
 
-    eprintln!("Source file: {}", source_path.display());
+    eprintln!("Source file: {}", shown(&source_path));
 
     if recording_disabled() {
         // Pass-through: the Circom recorder doesn't run a separate target
@@ -236,14 +237,15 @@ fn record(args: RecordArgs) -> Result<()> {
         })
         .transpose()?;
     codetracer_circom_recorder::recorder::record_with_libs(
-        &source_path,
+        // As it was given: whether it is a link matters there.
+        &args.program,
         &out_dir,
         use_cpp,
         &libs,
         inputs.as_deref(),
     )?;
 
-    eprintln!("Trace files written to {}", out_dir.display());
+    eprintln!("Trace files written to {}", shown(&out_dir));
 
     Ok(())
 }
