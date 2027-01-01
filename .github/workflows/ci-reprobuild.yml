@@ -180,6 +180,7 @@ jobs:
         with:
           env-flavor: reprobuild
           gh-token: ${{ github.token }}
+          repositories: codetracer-circom-recorder
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
 
