@@ -11,7 +11,8 @@
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 /// Main, a file beside it, a file from the `-l` folder, and one which that
 /// file includes from its own folder. Two of them are named `common.circom`.
@@ -82,14 +83,16 @@ impl Project {
     /// Record main with a compiler that is the shell script `script`. In it
     /// `circom` is the real one, `change` changes every source, and `later`
     /// runs a command when the recorder reads the `.sym` file: that file is a
-    /// pipe then, and the recorder waits for its text.
-    fn record(&self, script: &str) -> Output {
+    /// pipe then, and the recorder waits for its text. `pause` tells
+    /// `record_and_stop` that the recorder can be ended, and waits until it is.
+    fn recorder(&self, script: &str) -> Command {
         let change: String = SOURCES
             .iter()
             .map(|(name, _)| format!("echo changed > '{}'\n", self.root.join(name).display()))
             .collect();
         let circom = std::env::var("CIRCOM_BIN").unwrap_or_else(|_| "circom".to_string());
         let compiler = self.root.join("circom.sh");
+        let root = self.root.display();
         // The sixth argument is Circom's output folder.
         let text = format!(
             "#!/bin/sh\n\
@@ -100,20 +103,51 @@ impl Project {
             mv \"$sym\" \"$sym.text\" && mkfifo \"$sym\" || exit\n\
             (exec 3> \"$sym\"; \"$@\"; cat \"$sym.text\" >&3) < /dev/null > /dev/null 2>&1 &\n\
             }}\n\
+            pause() {{\n\
+            : > '{root}/ready'; n=0\n\
+            until [ -e '{root}/go' ] || [ $n -ge 600 ]; do sleep 0.1; n=$((n + 1)); done\n\
+            : > '{root}/gone'\n\
+            }}\n\
             {script}\n"
         );
         std::fs::write(&compiler, text).unwrap();
         std::fs::set_permissions(&compiler, std::fs::Permissions::from_mode(0o755)).unwrap();
-        Command::new(env!("CARGO_BIN_EXE_codetracer-circom-recorder"))
+        let mut recorder = Command::new(env!("CARGO_BIN_EXE_codetracer-circom-recorder"));
+        recorder
             .arg("record")
             .arg(self.root.join("project/main.circom"))
             .arg("-l")
             .arg(self.root.join("lib"))
             .arg("--out-dir")
             .arg(self.out_dir())
-            .env("CIRCOM_BIN", &compiler)
-            .output()
-            .expect("run the recorder")
+            .env("CIRCOM_BIN", &compiler);
+        recorder
+    }
+
+    fn record(&self, script: &str) -> Output {
+        self.recorder(script).output().expect("run the recorder")
+    }
+
+    /// Record like `record`, and end the recorder when `script` is at its
+    /// `pause`. Only the process started here is ended, by its handle.
+    fn record_and_stop(&self, script: &str) {
+        let mut recorder = self
+            .recorder(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("run the recorder");
+        let ready = appears(&self.root.join("ready"));
+        let ended_before = recorder.try_wait().unwrap();
+        recorder.kill().unwrap();
+        let status = recorder.wait().unwrap();
+        // The script goes on only now, and has to end as well.
+        self.write("go", "");
+        assert!(ready, "the script didn't come to its pause");
+        assert_eq!(ended_before, None, "the recorder ended by itself");
+        assert_eq!(status.code(), None);
+        assert!(appears(&self.root.join("gone")), "the script didn't end");
     }
 
     /// The sources as the recording should hold them, `main` with this text.
@@ -135,6 +169,18 @@ impl Project {
             assert_eq!(text, "changed\n", "{name}");
         }
     }
+}
+
+/// Wait until there is a file at `path`, for a minute at most.
+fn appears(path: &Path) -> bool {
+    let start = Instant::now();
+    while !path.exists() {
+        if start.elapsed() > Duration::from_secs(60) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
 }
 
 /// The real compiler.
@@ -281,8 +327,7 @@ fn a_recording_that_is_stopped_does_not_keep_earlier_sources() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(carried(&project.out_dir()).len(), SOURCES.len());
 
-    let output = project.record("circom \"$@\" || exit\nlater kill -9 $PPID");
-    assert_eq!(output.status.code(), None, "{}", stderr(&output));
+    project.record_and_stop("circom \"$@\" || exit\nlater pause");
     assert_eq!(carried(&project.out_dir()), BTreeMap::new());
 }
 
@@ -299,8 +344,7 @@ fn a_recorder_stopped_during_the_compilation_leaves_an_earlier_recording() {
     let earlier = recording();
     assert_eq!(earlier.1.len(), SOURCES.len());
 
-    let output = project.record("kill -9 $PPID");
-    assert_eq!(output.status.code(), None, "{}", stderr(&output));
+    project.record_and_stop("pause");
     assert!(recording() == earlier);
 }
 
